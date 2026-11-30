@@ -291,22 +291,20 @@ class ParticleArray:
         self.q_array = np.delete(self.q_array, index, 0)
 
     def rescale2energy(self, energy):
-        """
-        Method to rescale beam coordinates with new energy
+        """Set the reference energy [GeV], keeping physical Px, Py and E_i - E_ref.
 
-        :param energy: new energy
-        :return:
+        Each particle's total energy shifts by the change in reference energy.
+        Use LatticeEnergyProfile to preserve the particles' total energies.
         """
-        Ei = self.E
-        betai = np.sqrt(1 - (glb.m_e_GeV / Ei) ** 2)
-        Ef = energy
-        betaf = np.sqrt(1 - (glb.m_e_GeV / Ef) ** 2)
-
-        self.E = Ef
-        Rnn = Ei * betai / (Ef * betaf)
-        self.px()[:] = Rnn * self.px()[:]
-        self.py()[:] = Rnn * self.py()[:]
-        self.p()[:] = Rnn * self.p()[:]
+        if not np.isfinite(self.E) or self.E <= glb.m_e_GeV:
+            raise ValueError("The old reference energy must exceed the electron rest energy.")
+        if not np.isfinite(energy) or energy <= glb.m_e_GeV:
+            raise ValueError("The new reference energy must exceed the electron rest energy.")
+        momentum_scale = self.p0c / np.sqrt(energy**2 - glb.m_e_GeV**2)
+        self.px()[:] *= momentum_scale
+        self.py()[:] *= momentum_scale
+        self.p()[:] *= momentum_scale
+        self.E = energy
 
     def __str__(self):
         val = "ParticleArray: \n"

@@ -693,21 +693,19 @@ class Chicane(PhysProc):
 
 
 class LatticeEnergyProfile(PhysProc):
-    """
-    The PhysProcess shifts the canonical momentum according to new reference energy Eref
+    """Express the same particles relative to the section design energy Eref [GeV].
+
+    Preserve each particle's total energy and physical momenta. Apply at the
+    entrance to a magnetic section whose strengths use this design rigidity.
     """
     def __init__(self, Eref):
         super().__init__()
         self.Eref = Eref
 
     def apply(self, p_array, dz=0):
-        Eref_old = p_array.E
-        p0c_old = np.sqrt(Eref_old ** 2 - m_e_GeV ** 2)
-        p0c_new = np.sqrt(self.Eref ** 2 - m_e_GeV ** 2)
-        p_old = p_array.p()[:]
-        p_new = (p_old * p0c_old + Eref_old - self.Eref) / p0c_new
-        p_array.E = self.Eref
-        p_array.p()[:] = p_new[:]
+        energy_shift = p_array.E - self.Eref
+        p_array.rescale2energy(self.Eref)
+        p_array.p()[:] += energy_shift / p_array.p0c
 
 
 class IBS(PhysProc):

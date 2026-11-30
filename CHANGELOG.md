@@ -63,6 +63,10 @@ Versioning is date based: `YY.MM.patch`.
 
 ### Fixed
 
+- `LatticeEnergyProfile` preserves physical transverse momenta as well as
+  individual particle energies when switching to a magnetic section's design
+  reference. This corrects fixed-magnet tracking of off-energy bunches.
+
 - Corrected `SpontanRadEffects` mean loss in helical undulators and both
   radiation moments in dipoles. Quantum variance scales with magnetic length.
   Per-particle energy kicks preserve the direction of the electron momentum.

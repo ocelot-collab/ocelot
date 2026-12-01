@@ -9,6 +9,9 @@ Versioning is date based: `YY.MM.patch`.
 
 ### Added
 
+- Added zero-length `SRot` and `YRot` elements for EuXFEL surveys. They rotate
+  the downstream frame about the local longitudinal and vertical axes,
+  respectively, and use identity particle maps.
 - Analytical XYQuadrupole transfer maps and survey support, with CSR reference
   trajectories and physics regression tests. Entrance directions `x_angle`
   and `y_angle` extend the map, arrival time, survey and CSR field geometry
@@ -78,6 +81,10 @@ Versioning is date based: `YY.MM.patch`.
 - Preserve particle energies and transverse momenta in
   `recalculate_ref_particle()` by rescaling normalized momentum coordinates
   when the reference energy changes.
+- Fixed the survey of a thin `Multipole`. The normal and skew dipole components
+  of `kn[0]` turn the reference direction at zero length, using the same
+  design tilt convention as `SBend`. Higher-order strengths alone preserve
+  the survey frame.
 - CSR reference trajectories now join analytical arcs and RK field orbits in
   transported element frames, including bends in different planes. RK bends
   stop at the specified arc length without duplicate endpoint samples.

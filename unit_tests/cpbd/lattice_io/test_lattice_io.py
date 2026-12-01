@@ -1,3 +1,5 @@
+import runpy
+
 import numpy as np
 
 from ocelot.cpbd.elements import Bend, Cavity, Drift, Matrix, Quadrupole
@@ -9,6 +11,38 @@ def _load_namespace(lines):
     namespace = {}
     exec("".join(lines), namespace)
     return namespace
+
+
+def test_save_and_reload_survey_rotations(tmp_path):
+    from ocelot import SRot, YRot
+
+    roll = SRot(-0.02, eid="ROLL")
+    lattice = MagneticLattice([roll, YRot(0.003, eid="TURN"), SRot(eid="ZERO"), roll])
+    path = tmp_path / "lattice.py"
+    lattice.save_as_py_file(path)
+
+    rebuilt = MagneticLattice(runpy.run_path(str(path))["cell"])
+    assert [(type(e), e.id, e.angle) for e in rebuilt.sequence] == [
+        (SRot, "ROLL", -0.02), (YRot, "TURN", 0.003), (SRot, "ZERO", 0.), (SRot, "ROLL", -0.02)
+    ]
+    assert rebuilt.sequence[0] is rebuilt.sequence[-1]
+
+
+def test_save_keeps_existing_external_rotation_type(tmp_path, monkeypatch):
+    # Lattices predating the native elements can define their own SRot.
+    (tmp_path / "local_rotations.py").write_text(
+        "from ocelot.cpbd.elements import SRot as NativeSRot\n"
+        "class SRot(NativeSRot):\n"
+        "    pass\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    from local_rotations import SRot
+
+    path = tmp_path / "lattice.py"
+    MagneticLattice([SRot(0.1, eid="ROLL"), Drift(l=2., eid="D")]).save_as_py_file(path)
+    roll, _ = runpy.run_path(str(path))["cell"]
+    assert type(roll) is SRot
+    assert roll.angle == 0.1
 
 
 def test_get_elements_returns_unique_sequence_elements_in_order():

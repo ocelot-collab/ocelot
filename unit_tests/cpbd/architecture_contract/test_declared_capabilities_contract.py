@@ -8,6 +8,7 @@ from ocelot.cpbd.elements.drift import Drift
 from ocelot.cpbd.elements.hcor import Hcor
 from ocelot.cpbd.elements.matrix import Matrix
 from ocelot.cpbd.elements.marker import Marker
+from ocelot.cpbd.elements.rotation import SRot, YRot
 from ocelot.cpbd.elements.monitor import Monitor
 from ocelot.cpbd.elements.multipole import Multipole
 from ocelot.cpbd.elements.octupole import Octupole
@@ -37,6 +38,8 @@ from ocelot.cpbd.transformations.undulator_test import UndulatorTestTM
 DECLARED_TM_FACTORIES = [
     ("Aperture", lambda: Aperture(xmax=1e-3, ymax=2e-3, eid="AP_META"), (TransferMap, SecondTM)),
     ("Marker", lambda: Marker(eid="MK_META"), (TransferMap, SecondTM)),
+    ("SRot", lambda: SRot(angle=0.1), (TransferMap, SecondTM)),
+    ("YRot", lambda: YRot(angle=0.1), (TransferMap, SecondTM)),
     ("Monitor", lambda: Monitor(l=0.1, eid="MON_META"), (TransferMap, SecondTM)),
     ("Drift", lambda: Drift(l=0.2, eid="D_META"), (TransferMap, SecondTM, ExactDriftTM, KickTM, RungeKuttaGlobalTM, RungeKuttaOcelotTM, RungeKuttaTM, RungeKuttaTrTM)),
     ("Hcor", lambda: Hcor(l=0.2, angle=1e-4, eid="HC_META"), (TransferMap, SecondTM)),

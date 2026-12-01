@@ -2,33 +2,6 @@ import inspect
 from numbers import Number
 
 
-_ELEMENT_IMPORT_ORDER = (
-    'UnknownElement',
-    'Aperture',
-    'Bend',
-    'Cavity',
-    'Drift',
-    'Element',
-    'Hcor',
-    'Marker',
-    'Matrix',
-    'Monitor',
-    'Multipole',
-    'Octupole',
-    'Pulse',
-    'Quadrupole',
-    'RBend',
-    'SBend',
-    'Sextupole',
-    'Solenoid',
-    'TDCavity',
-    'TWCavity',
-    'Undulator',
-    'Vcor',
-    'XYQuadrupole',
-)
-
-
 class LatticeIO:
     """
     Utility class that holds all IO functions of MagneticLattice for storing it in a python file.
@@ -144,26 +117,23 @@ class LatticeIO:
         imported from ``ocelot.cpbd.elements``; custom element classes are
         imported from their defining module when possible.
         """
-        elements = LatticeIO._unique_sequence_elements(lattice.sequence)
-        element_types = {element.__class__.__name__ for element in elements}
+        from ocelot.cpbd import elements as public_elements
+
+        native_names = set()
+        custom_imports = set()
+        for element in LatticeIO._unique_sequence_elements(lattice.sequence):
+            cls = type(element)
+            name = cls.__name__
+            if name in public_elements.__all__ and cls is getattr(public_elements, name):
+                native_names.add(name)
+            elif cls.__module__ != '__main__':
+                custom_imports.add((cls.__module__, name))
 
         lines = []
-        known_elements = [name for name in _ELEMENT_IMPORT_ORDER if name in element_types]
+        known_elements = [name for name in public_elements.__all__ if name in native_names]
         if known_elements:
             lines.append('from ocelot.cpbd.elements import ' + ', '.join(known_elements) + '\n')
-
-        custom_imports = []
-        known_element_set = set(_ELEMENT_IMPORT_ORDER)
-        for element in elements:
-            cls = element.__class__
-            if cls.__name__ in known_element_set:
-                continue
-            module_name = cls.__module__
-            if module_name == '__main__':
-                continue
-            custom_imports.append((module_name, cls.__name__))
-
-        for module_name, class_name in sorted(set(custom_imports)):
+        for module_name, class_name in sorted(custom_imports):
             lines.append(f'from {module_name} import {class_name}\n')
 
         if include_twiss:

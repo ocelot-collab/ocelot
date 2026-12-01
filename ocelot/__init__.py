@@ -56,7 +56,7 @@ __all__ = [
 
     # === Lattice Elements ===
     'Element', 'Multipole', 'Quadrupole', 'RBend', "Matrix", "UnknownElement",
-    'SBend', 'Bend', 'Drift', 'Undulator', 'Hcor', "Solenoid", "TDCavity",
+    'SBend', 'Bend', 'Drift', 'Undulator', 'Hcor', "Solenoid", "TDCavity", "SRot", "YRot",
     'Vcor', "Sextupole", "Monitor", "Marker", "Octupole", "Cavity", "TWCavity", "Aperture",
     "XYQuadrupole",
 
@@ -144,6 +144,8 @@ _LAZY_EXPORTS = {
     "Matrix": ("ocelot.cpbd.elements.matrix", "Matrix"),
     "UnknownElement": ("ocelot.cpbd.elements.unknown_element", "UnknownElement"),
     "SBend": ("ocelot.cpbd.elements.sbend", "SBend"),
+    "SRot": ("ocelot.cpbd.elements.rotation", "SRot"),
+    "YRot": ("ocelot.cpbd.elements.rotation", "YRot"),
     "Bend": ("ocelot.cpbd.elements.bend", "Bend"),
     "Drift": ("ocelot.cpbd.elements.drift", "Drift"),
     "Undulator": ("ocelot.cpbd.elements.undulator", "Undulator"),

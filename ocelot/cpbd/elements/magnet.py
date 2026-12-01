@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 from ocelot.common.globals import speed_of_light, m_e_GeV
-from ocelot.common.geometry import get_tilt_matrix
+from ocelot.common.geometry import get_bend_matrix, get_tilt_matrix
 from ocelot.cpbd.elements.element import Element
 from ocelot.cpbd.r_matrix import uni_matrix
 
@@ -179,10 +179,9 @@ class Magnet(Element):
         if self.angle == 0. or self.l == 0.:
             return super()._design_face(s)
         a = self.angle * (s / self.l)
-        ca, sa = np.cos(a), np.sin(a)
         # Arc displacement, using sinc to retain precision at small angles.
         position = s * np.array([-np.sin(a / 2) * np.sinc(a / (2 * np.pi)), 0., np.sinc(a / np.pi)])
-        axes = np.array([[ca, 0., -sa], [0., 1., 0.], [sa, 0., ca]])
+        axes = get_bend_matrix(a)
         roll = get_tilt_matrix(self.tilt)
         return roll @ position, roll @ axes @ roll.T
 

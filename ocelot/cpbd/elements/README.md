@@ -518,6 +518,7 @@ The columns below deliberately separate:
 | --- | --- | --- | --- | --- | --- |
 | `Aperture` | No | `TransferMap` via generic `Element` first-order fallback | `TransferMap`, `SecondTM` | none | No dedicated aperture-specific transformation; mainly a holder for aperture metadata and offsets. |
 | `Marker` | No | `TransferMap` via generic `Element` first-order fallback | `TransferMap`, `SecondTM` | none | Zero-length reference point. |
+| `SRot` / `YRot` | No | Identity | `TransferMap`, `SecondTM` | none | EuXFEL survey-only rotations with identity particle maps. From aligned axes, `SRot(a)` gives `PSI = +a` and `YRot(a)` gives `THETA = -a`. Each acts about its local axis at zero length. |
 | `Monitor` | No | `TransferMap` via generic `Element` first-order fallback | `TransferMap`, `SecondTM` | none | Diagnostic state such as `x`, `y`, `x_ref`, `y_ref` lives on the atom. |
 | `Matrix` | No | `TransferMap` from stored `R` / `B` data | `TransferMap`, `SecondTM` | none | Full-element maps use the stored `R` / `B` / `T` data. Partial slices are intentionally limited: `first_order_only=True` returns a drift-like first-order optics approximation with linearly scaled `delta_e`, while active partial tracking slices raise. |
 | `UnknownElement` | No | `TransferMap` via inherited `Magnet` first-order hook | `TransferMap`, `SecondTM`, `KickTM` | none | Legacy placeholder family, but its generic `Magnet` hook surface is now declared explicitly. |

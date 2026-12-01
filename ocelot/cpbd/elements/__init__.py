@@ -2,8 +2,8 @@ from importlib import import_module
 
 __all__ = ['UnknownElement', 'Aperture', 'Bend', 'Cavity', 'Drift', 'Element',
            'Hcor', 'Marker', 'Matrix', 'Monitor', 'Multipole', 'Octupole', 'Pulse',
-           'Quadrupole', 'RBend', 'SBend', 'Sextupole', 'Solenoid', 'TDCavity',
-           'TWCavity', 'Undulator', 'Vcor', 'XYQuadrupole']
+           'Quadrupole', 'RBend', 'SBend', 'SRot', 'Sextupole', 'Solenoid', 'TDCavity',
+           'TWCavity', 'Undulator', 'Vcor', 'XYQuadrupole', 'YRot']
 
 _LAZY_EXPORTS = {
     'UnknownElement': ('ocelot.cpbd.elements.unknown_element', 'UnknownElement'),
@@ -22,6 +22,7 @@ _LAZY_EXPORTS = {
     'Quadrupole': ('ocelot.cpbd.elements.quadrupole', 'Quadrupole'),
     'RBend': ('ocelot.cpbd.elements.rbend', 'RBend'),
     'SBend': ('ocelot.cpbd.elements.sbend', 'SBend'),
+    'SRot': ('ocelot.cpbd.elements.rotation', 'SRot'),
     'Sextupole': ('ocelot.cpbd.elements.sextupole', 'Sextupole'),
     'Solenoid': ('ocelot.cpbd.elements.solenoid', 'Solenoid'),
     'TDCavity': ('ocelot.cpbd.elements.tdcavity', 'TDCavity'),
@@ -29,6 +30,7 @@ _LAZY_EXPORTS = {
     'Undulator': ('ocelot.cpbd.elements.undulator', 'Undulator'),
     'Vcor': ('ocelot.cpbd.elements.vcor', 'Vcor'),
     'XYQuadrupole': ('ocelot.cpbd.elements.xyquadruple', 'XYQuadrupole'),
+    'YRot': ('ocelot.cpbd.elements.rotation', 'YRot'),
 }
 
 

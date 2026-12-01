@@ -1,5 +1,6 @@
 import numpy as np
 
+from ocelot.common.geometry import get_bend_matrix, get_tilt_matrix, thin_rotation_geometry
 from ocelot.cpbd.tm_params.first_order_params import FirstOrderParams
 from ocelot.cpbd.elements.element import Element
 from ocelot.cpbd.tm_params.multipole_params import MultipoleParams, thin_dipole_dispersion, thin_multipole_matrix
@@ -33,6 +34,18 @@ class MultipoleAtom(Element):
 
     def create_multipole_tm_main_params(self):
         return MultipoleParams(self.kn, self.dx, self.dy, self.tilt + self.dtilt)
+
+    def get_transfer_geometry(self):
+        dipole = self.kn[0]
+        if dipole == 0:
+            return super().get_transfer_geometry()
+
+        angle, tilt = dipole.real, self.tilt
+        if dipole.imag:
+            # In magnet axes the reference bends towards (-Re(kn[0]), +Im(kn[0])).
+            angle, tilt = abs(dipole), tilt - np.angle(dipole)
+        roll = get_tilt_matrix(tilt)
+        return thin_rotation_geometry(roll @ get_bend_matrix(angle) @ roll.T)
 
     def create_first_order_main_params(self, energy: float, delta_length: float = None) -> FirstOrderParams:
         dipole = thin_dipole_dispersion(self.kn[0], energy)

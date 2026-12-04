@@ -20,6 +20,15 @@ def truncated_normal(mean: float, sigma: float, clip: float = 3.0) -> float:
     return truncnorm.rvs(a, b, loc=mean, scale=sigma)
 
 
+def _selection_indices(lat, elements):
+    """Map each selected lattice position to its requested rows or columns."""
+    indices = {}
+    for i, element in enumerate(elements):
+        position = lat.resolve_element_index(element)
+        indices.setdefault(position, []).append(i)
+    return indices
+
+
 def quad_response_matrix(
     lat: MagneticLattice,
     quads: List[Quadrupole],
@@ -67,8 +76,8 @@ def quad_response_matrix(
     -----
     • Only BPMs located downstream of a given quadrupole contribute to that
       column of the response matrix.
-    • The optics is currently evaluated at a fixed reference beam energy
-      (14 GeV by default).
+    • The linear design maps use the local reference energy at each element.
+      A quadrupole downstream of every selected BPM has a zero column.
     • These matrices form the building blocks of the full BBA linear system
       used to extract BPM and quadrupole misalignments from multi-energy orbit data.
     """
@@ -77,16 +86,26 @@ def quad_response_matrix(
     k = len(quads)
     Px = np.zeros((n, k))
     Py = np.zeros((n, k))
-    for j, q in enumerate(quads):
-        Q = q.R(energy=energy)[0]
-        for i, bpm in enumerate(bpms):
-            start_indx = lat.sequence.index(q)
-            if lat.sequence.index(bpm) < start_indx:
-                continue
-            temp_lat = MagneticLattice(lat.sequence[start_indx+1:], stop=bpm)
-            _, R, _ = temp_lat.transfer_maps(energy=energy)
-            Px[i, j] = (1 - Q[0,0]) * R[0, 0] - Q[1, 0] * R[0, 1]
-            Py[i, j] = (1 - Q[2, 2]) * R[2, 2] - Q[3, 2] * R[2, 3]
+    quad_columns = _selection_indices(lat, quads)
+    bpm_rows = _selection_indices(lat, bpms)
+    # Columns 0:k propagate unit x offsets, columns k:2*k unit y offsets.
+    response = np.zeros((6, 2 * k))
+    for position, elem in enumerate(lat.sequence[:max(bpm_rows, default=-1) + 1]):
+        columns = quad_columns.get(position, ())
+        for j in columns:
+            # Enter the displaced magnet's frame. Returning to the lab frame
+            # at its exit gives (I - Q) times its displacement.
+            response[0, j] -= 1
+            response[2, k + j] -= 1
+        for tm in elem.first_order_tms:
+            response = tm.get_params(energy).get_rotated_R() @ response
+            energy += tm.get_delta_e()
+        for j in columns:
+            response[0, j] += 1
+            response[2, k + j] += 1
+        for i in bpm_rows.get(position, ()):
+            Px[i] = response[0, :k]
+            Py[i] = response[2, k:]
     return Px, Py
 
 
@@ -132,8 +151,7 @@ def launch_response_matrix(
 
     Notes
     -----
-    • The accumulated transfer maps are reset after each BPM to store the
-      propagation up to that location individually.
+    • Rows are returned in the supplied BPM order.
     • The beam energy is incremented at each transport step by the value
       returned from `tm.get_delta_e()`.
     • The matrices `Rx` and `Ry` are later used as part of the global
@@ -154,14 +172,13 @@ def launch_response_matrix(
     Ta = np.zeros((6, 6, 6))
     Ba = np.zeros((6, 1))
     E = energy
-    i = 0
-    for elem in lat.sequence:
+    bpm_rows = _selection_indices(lat, bpms)
+    for position, elem in enumerate(lat.sequence):
         for Rb, Bb, Tb, tm in zip(elem.R(E), elem.B(E), elem.T(E), elem.tms):
             Ba, Ra, Ta = transfer_maps_mult(Ba, Ra, Ta, Bb, Rb, Tb)
             E += tm.get_delta_e()
-        if elem in bpms:
+        for i in bpm_rows.get(position, ()):
             Rx[i, 0], Rx[i, 1], Ry[i, 0], Ry[i, 1] = Ra[0, 0], Ra[0, 1], Ra[2, 2], Ra[2, 3]
-            i += 1
     return Rx, Ry
 
 
@@ -254,14 +271,7 @@ def read_orbit(
     if bpm_offset_y is not None and len(bpm_offset_y) != len(bpms):
         raise ValueError("Length of `bpm_offset_y` must match length of `bpms`.")
 
-    seq_set = set(lat.sequence)
-    missing = [b for b in bpms if b not in seq_set]
-    if missing:
-        ids = [getattr(b, "id", repr(b)) for b in missing]
-        raise ValueError(f"BPMs not found in lattice sequence: {ids}")
-
-    # Map BPM -> index for O(1) lookup
-    bpm_idx = {b: i for i, b in enumerate(bpms)}
+    bpm_rows = _selection_indices(lat, bpms)
 
     # Copy initial particle (avoid modifying caller’s instance)
     p = copy.deepcopy(pinit)
@@ -270,18 +280,16 @@ def read_orbit(
     p.y = p.y + truncated_normal(0.0, launch_jitter[2], clip=launch_jitter_truncated)
     p.py = p.py + truncated_normal(0.0, launch_jitter[3], clip=launch_jitter_truncated)
 
-    mx, my = [], []
-    s = []
+    mx, my, s = np.empty((3, len(bpms)))
     sx, sy = noise_rms
 
     # --- Tracking
 
-    for elem in lat.sequence:
+    for position, elem in enumerate(lat.sequence):
         for tm in getattr(elem, "tms", ()):
             tm.apply([p])
 
-        if elem in bpm_idx:
-            i = bpm_idx[elem]
+        for i in bpm_rows.get(position, ()):
             p_bpm = copy.copy(p)
 
             # Apply BPM offsets (subtract)
@@ -296,11 +304,11 @@ def read_orbit(
             if sy:
                 p_bpm.y += truncated_normal(0.0, sy, clip=noise_truncated)
 
-            mx.append(p_bpm.x)
-            my.append(p_bpm.y)
-            s.append(p_bpm.s)
+            mx[i] = p_bpm.x
+            my[i] = p_bpm.y
+            s[i] = p_bpm.s
 
-    return np.array(mx), np.array(my), np.array(s)
+    return mx, my, s
 
 
 def get_random_offsets(
@@ -376,7 +384,7 @@ def _response_cache_payload(
             elem_id = f"{type(elem).__name__}_{i}"
         lat_sequence_ids.append(str(elem_id))
     return {
-        "algo": "generate_response_matrices_for_energies_cached_v1",
+        "algo": "generate_response_matrices_for_energies_cached_v2",
         "lat_sequence_ids": lat_sequence_ids,
         "quad_ids": [str(getattr(q, "id", f"quad_{i}")) for i, q in enumerate(quads)],
         "quad_k1": [float(q.k1) for q in quads],
@@ -430,26 +438,28 @@ def generate_response_matrices_for_energies(
 
     k1_ref = [q.k1 for q in quads]
 
-    for energy in energies:
-        coeff = Eref / energy
-        for i, q in enumerate(quads):
-            q.k1 = k1_ref[i] * coeff
+    try:
+        for energy in energies:
+            coeff = Eref / energy
+            for i, q in enumerate(quads):
+                q.k1 = k1_ref[i] * coeff
 
-        if plot:
-            tws = periodic_twiss(lat) if tws0 is None else twiss(lat, tws0)
-            plot_opt_func(lat, tws, title=f"Energy {energy} GeV")
+            if plot:
+                seed = copy.copy(tws0) if tws0 is not None else Twiss()
+                seed.E = energy
+                tws = periodic_twiss(lat, seed) if tws0 is None else twiss(lat, seed)
+                plot_opt_func(lat, tws, title=f"Energy {energy} GeV")
 
-        px, py = quad_response_matrix(lat, quads, bpms, energy=energy)
-        rx, ry = launch_response_matrix(lat, bpms, energy=energy)
+            px, py = quad_response_matrix(lat, quads, bpms, energy=energy)
+            rx, ry = launch_response_matrix(lat, bpms, energy=energy)
 
-        Px.append(px)
-        Py.append(py)
-        Rx.append(rx)
-        Ry.append(ry)
-
-    # restore original strengths
-    for i, q in enumerate(quads):
-        q.k1 = k1_ref[i]
+            Px.append(px)
+            Py.append(py)
+            Rx.append(rx)
+            Ry.append(ry)
+    finally:
+        for q, strength in zip(quads, k1_ref):
+            q.k1 = strength
 
     return Rx, Ry, Px, Py
 
@@ -731,7 +741,7 @@ def read_bpm_trajectories_vs_energy(
                 q.k1 = k1_ref[i] * coeff
 
             # track a representative particle for continuous trajectory
-            pinit = Particle(x=Xinit[0], px=Xinit[1], y=Yinit[0], py=Yinit[1])
+            pinit = Particle(x=Xinit[0], px=Xinit[1], y=Yinit[0], py=Yinit[1], E=energy)
             p_list = lattice_track(lat, p=copy.copy(pinit))
             s = np.array([p.s for p in p_list])
             x_traj = np.array([p.x for p in p_list])

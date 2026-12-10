@@ -10,7 +10,9 @@ from ocelot.cpbd.beam import (cov_matrix_from_twiss,
                               Twiss,
                               twiss_iterable_to_df,
                               generate_parray,
+                              recalculate_ref_particle,
                               s_to_cur,
+                              slice_analysis,
                               )
 from ocelot.common.globals import m_e_GeV, speed_of_light
 
@@ -26,6 +28,10 @@ from ocelot.common.globals import m_e_GeV, speed_of_light
 # dpx=0.00697330389,
 # dy=-0.02816641057,
 # dpy=0.002391521083
+
+
+def test_slice_analysis_facade_export():
+    assert callable(slice_analysis)
 
 
 def test_cov_matrix_to_parray():
@@ -144,6 +150,58 @@ def test_particle_array_total_charge():
     assert parray.total_charge == charge0 + charge1
 
 
+@pytest.mark.parametrize("energy", [0.001, 0.130, 2.4])
+@pytest.mark.parametrize("first_energy_offset", [-0.035, 0.0, 0.025])
+def test_recalculate_ref_particle_preserves_physical_beam(energy, first_energy_offset):
+    parray = ParticleArray(4)
+    parray.E = energy
+    parray.s = 2.0
+    parray.rparticles[:] = [
+        [1e-4, -2e-4, 3e-4, 0.0],
+        [2e-3, -1e-3, 0.0, 3e-3],
+        [-2e-4, 3e-4, 0.0, 1e-4],
+        [-1e-3, 0.0, 2e-3, -3e-3],
+        [3e-4, -1e-4, 0.0, 4e-4],
+        [first_energy_offset, -0.01, 0.015, 0.04],
+    ]
+    parray.q_array[:] = [1e-12, 2e-12, 3e-12, 4e-12]
+    original_coordinates = parray.rparticles.copy()
+    original_charges = parray.q_array.copy()
+    pc_before = np.sqrt(energy**2 - m_e_GeV**2)
+    energies_before = energy + pc_before * parray.p()
+    transverse_momenta_before = pc_before * parray.rparticles[[1, 3]]
+    longitudinal_positions_before = parray.s - parray.tau()
+
+    assert recalculate_ref_particle(parray) is parray
+
+    # A change of reference must not change physical energies or momenta,
+    # including at low energy where momentum is appreciably different from E/c.
+    pc_after = np.sqrt(parray.E**2 - m_e_GeV**2)
+    np.testing.assert_allclose(
+        parray.E + pc_after * parray.p(), energies_before, rtol=2e-15, atol=0,
+    )
+    np.testing.assert_allclose(
+        pc_after * parray.rparticles[[1, 3]], transverse_momenta_before,
+        rtol=2e-15, atol=0,
+    )
+    np.testing.assert_allclose(
+        parray.s - parray.tau(), longitudinal_positions_before, rtol=0, atol=5e-16,
+    )
+    np.testing.assert_array_equal(parray.rparticles[[0, 2]], original_coordinates[[0, 2]])
+    np.testing.assert_array_equal(parray.q_array, original_charges)
+    np.testing.assert_allclose(parray.E, energies_before[0], rtol=2e-15, atol=0)
+    assert parray.p()[0] == 0.0
+    assert parray.tau()[0] == 0.0
+
+    # Repeating the operation on an already referenced beam is a no-op.
+    referenced_coordinates = parray.rparticles.copy()
+    referenced_energy, referenced_s = parray.E, parray.s
+    recalculate_ref_particle(parray)
+    np.testing.assert_array_equal(parray.rparticles, referenced_coordinates)
+    assert parray.E == referenced_energy
+    assert parray.s == referenced_s
+
+
 def test_get_twiss_from_slice():
     tws0 = Twiss()
     tws0.E = 0.5
@@ -189,6 +247,8 @@ def test_parray_I():
 
 def test_ParticleArray_slicing():
     parray = ParticleArray(n=5)
+    parray.E = 0.130
+    parray.s = 2.0
 
     rparts = np.random.rand(*parray.rparticles.shape)
     charges = np.random.rand(*parray.q_array.shape)
@@ -203,9 +263,74 @@ def test_ParticleArray_slicing():
 
     assert (sliced_parray.rparticles == rparts[..., start:stop]).all()
     assert (sliced_parray.q_array == charges[..., start:stop]).all()
+    assert sliced_parray.E == parray.E
+    assert sliced_parray.s == parray.s
+
+
+def test_particle_array_slice_records_losses_independently():
+    parray = ParticleArray(n=5)
+    parray.rparticles[:] = np.arange(30).reshape(6, 5)
+    parray.q_array[:] = np.arange(1, 6) * 1e-12
+    parray.s = 2.0
+    parray.delete_particles([0])
+    original_coordinates = parray.rparticles.copy()
+    original_charges = parray.q_array.copy()
+
+    subset = parray[1::2]
+    subset.delete_particles([0])
+    subset.delete_particles([0])
+
+    assert subset.n == 0
+    assert subset.q_array.size == 0
+    assert subset.lost_particle_recorder.lost_particles == [0, 1]
+    assert subset.lost_particle_recorder.lp_to_pos_hist == [(2.0, 1), (2.0, 1)]
+    assert parray.lost_particle_recorder.lost_particles == [0]
+    assert parray.lost_particle_recorder.lp_to_pos_hist == [(2.0, 1)]
+    np.testing.assert_array_equal(parray.rparticles, original_coordinates)
+    np.testing.assert_array_equal(parray.q_array, original_charges)
+
+
+@pytest.mark.parametrize("idx", [0, -1])
+def test_particle_array_index_preserves_coordinates_and_beam_state(idx):
+    parray = ParticleArray(n=3)
+    parray.rparticles[:] = np.arange(18).reshape(6, 3)
+    parray.q_array[:] = [1e-12, 2e-12, 3e-12]
+    parray.E = 0.130
+    parray.s = 2.0
+
+    particle = parray[idx]
+
+    np.testing.assert_array_equal(
+        [particle.x, particle.px, particle.y, particle.py, particle.tau, particle.p],
+        parray.rparticles[:, idx],
+    )
+    assert particle.E == parray.E
+    assert particle.s == parray.s
+    assert particle.q == parray.q_array[idx]
 
 def test_Twiss_from_series(a_twiss_dictionary):
     series = pd.Series(data=a_twiss_dictionary)
     twiss = Twiss.from_series(series)
     for key, value in a_twiss_dictionary.items():
         assert getattr(twiss, key) == value
+
+
+def test_particle_list_conversion_preserves_weights_and_reference():
+    bunch = ParticleArray(2)
+    bunch.E, bunch.s = 0.2, 3.1
+    bunch.q_array[:] = [1e-12, 3e-12]
+    restored = ParticleArray()
+    restored.list2array(bunch.array2list())
+    np.testing.assert_array_equal(restored.q_array, bunch.q_array)
+    assert (restored.E, restored.s) == (bunch.E, bunch.s)
+
+
+def test_invalid_new_energy_preserves_particle_coordinates():
+    bunch = ParticleArray(2)
+    bunch.E = 0.001
+    bunch.p()[:] = [-0.8, 0.1]
+    before = bunch.rparticles.copy()
+    with pytest.raises(ValueError, match="new reference energy"):
+        recalculate_ref_particle(bunch)
+    np.testing.assert_array_equal(bunch.rparticles, before)
+    assert bunch.E == 0.001

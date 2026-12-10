@@ -1,5 +1,20 @@
 """Test of the demo file demos/ebeam/dba.py"""
 
+import numpy as np
+import pytest
+from ocelot.cpbd.beam.analysis import get_envelope
+from ocelot.cpbd.beam.core import Twiss
+from ocelot.cpbd.beam.generator import generate_parray
+from ocelot.cpbd.elements.drift import Drift
+from ocelot.cpbd.elements.marker import Marker
+from ocelot.cpbd.elements.quadrupole import Quadrupole
+from ocelot.cpbd.magnetic_lattice import MagneticLattice
+from ocelot.cpbd.match import match
+from ocelot.cpbd.navi import Navigator
+from ocelot.cpbd.optics import lattice_transfer_map, twiss
+from ocelot.cpbd.track import track
+
+
 import os
 import sys
 import time
@@ -9,6 +24,15 @@ REF_RES_DIR = FILE_DIR + '/ref_results/'
 
 from unit_tests.params import *
 from match_conf import *
+
+
+def _twiss_values(samples):
+    """Compare public optics properties, including the projected beta and alpha."""
+    rows = []
+    for sample in samples:
+        row = {key: value for key, value in sample.to_series().items() if not key.startswith("_")}
+        rows.append(dict(row, gamma_x=sample.gamma_x, gamma_y=sample.gamma_y))
+    return rows
 
 
 def test_lattice_transfer_map(lattice, lattice_inj=None, update_ref_values=False):
@@ -37,7 +61,7 @@ def test_twiss(lattice, lattice_inj=None, update_ref_values=False):
 
     tws = twiss(lattice, tws0, nPoints=20)
     
-    tws = obj2dict(tws)
+    tws = _twiss_values(tws)
     
     if update_ref_values:
         return tws
@@ -67,7 +91,7 @@ def test_solenoid_match(lattice, lattice_inj=None, update_ref_values=False):
 
     tws = twiss(lattice, tws0, nPoints=20)
 
-    tws = obj2dict(tws)
+    tws = _twiss_values(tws)
 
     sol1.k = k
     lattice.update_transfer_maps()
@@ -99,7 +123,7 @@ def test_quad_match(lattice, lattice_inj=None, update_ref_values=False):
 
     tws = twiss(lattice, tws0, nPoints=20)
 
-    tws = obj2dict(tws)
+    tws = _twiss_values(tws)
     q1.k1 = q1_k1
     q2.k1 = q2_k1
     lattice.update_transfer_maps()
@@ -130,7 +154,7 @@ def test_quad_match_with_dict(lattice, lattice_inj=None, update_ref_values=False
 
     tws = twiss(lattice, tws0, nPoints=20)
 
-    tws = obj2dict(tws)
+    tws = _twiss_values(tws)
     q1.k1 = q1_k1
     q2.k1 = q2_k1
     lattice.update_transfer_maps()
@@ -198,7 +222,7 @@ def test_bend_k_match(lattice, lattice_inj=None, update_ref_values=False):
     res = match(lattice, constr, vars, tws0, verbose=False)
     tws = twiss(lattice, tws0, nPoints=20)
 
-    tws = obj2dict(tws)
+    tws = _twiss_values(tws)
     b1.k1 = b1_k1
     b2.k1 = b2_k1
     lattice.update_transfer_maps()
@@ -229,7 +253,7 @@ def test_bend_angle_match(lattice, lattice_inj=None, update_ref_values=False):
     res = match(lattice, constr, vars, tws0, verbose=False, vary_bend_angle=True)
     tws = twiss(lattice, tws0, nPoints=20)
 
-    tws = obj2dict(tws)
+    tws = _twiss_values(tws)
     b1.angle = b1_angle
     b2.angle = b2_angle
     lattice.update_transfer_maps()
@@ -270,7 +294,7 @@ def test_inj_lattice(lattice, lattice_inj, update_ref_values=False):
     tws0.alpha_y = -0.838833736086
 
     tws = twiss(lattice_inj, tws0, nPoints=10)
-    tws = obj2dict(tws)
+    tws = _twiss_values(tws)
     if update_ref_values:
         return tws
 
@@ -303,7 +327,9 @@ def test_beam_matching(lattice, lattice_inj, update_ref_values=False):
                                "alpha_x": alpha_x, "alpha_y": alpha_y}}
 
     navi = Navigator(lattice_inj)
-    res = match_beam(lattice_inj, constr, vars, p_array, navi, verbose=True, max_iter=15, method='simplex')
+    # This regression checks the result after 15 evaluations, before convergence.
+    with pytest.warns(RuntimeWarning, match="Maximum number of function evaluations has been exceeded"):
+        res = match_beam(lattice_inj, constr, vars, p_array, navi, verbose=True, max_iter=15, method='simplex')
     navi.reset_position()
     for i, q in enumerate(vars):
         q.k1 = res[i]

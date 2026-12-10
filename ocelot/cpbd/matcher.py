@@ -11,6 +11,7 @@ problem.vary_element(q1, quantity="k1", limits=(-10, 10), name="Q1")
 problem.vary_linked_elements([q2, q3], scales=[1.0, -1.0], quantity="k1", name="PS_Q23")
 problem.target_twiss(end, "beta_x", value=12.0, tol=1e-3)
 problem.target_twiss_delta(m1, m2, "muy", value=3*np.pi/2, wrap_phase=True)
+problem.target_phase_advance(m1, m2, "x", value=np.pi/2)
 problem.target_rmatrix(m1, m2, i=0, j=1, value=8.0)
 result = problem.solve(solver="ls_trf", max_iter=300)
 print(result.success, result.merit)
@@ -28,6 +29,7 @@ from scipy.optimize import OptimizeResult, least_squares, minimize
 from ocelot.cpbd.beam import Twiss
 from ocelot.cpbd.beam_params import radiation_integrals
 from ocelot.cpbd.elements.optic_element import OpticElement
+from ocelot.cpbd.optics import UnstableLatticeError
 
 
 def _as_float(value: Any, name: str) -> float:
@@ -58,6 +60,11 @@ def _residual_scalar(value: float, target: float, relation: str, tol: float) -> 
 
 def _wrap_to_pi(value: float) -> float:
     return (value + np.pi) % (2.0 * np.pi) - np.pi
+
+
+def _diff_mod(a: float, b: float, periodicity: float) -> float:
+    """Return a periodic difference in ``[-periodicity/2, periodicity/2)``."""
+    return (a - b + periodicity / 2) % periodicity - periodicity / 2
 
 
 @dataclass
@@ -162,8 +169,10 @@ class MatchState:
         - If ``periodic=True``, this is the periodic Twiss found from the
           current lattice/variables.
     twiss_by_element:
-        Dictionary mapping element object -> Twiss at that element (after
-        applying its first-order transfer maps).
+        Dictionary mapping uniquely placed element objects -> Twiss at that
+        element (after applying its first-order transfer maps). Repeated
+        element instances are omitted because one object cannot identify one
+        lattice position; use :meth:`twiss_at` with ``occurrence`` instead.
     twiss_sequence:
         Ordered list of Twiss objects along ``lat.sequence``.
         Item ``i`` corresponds to ``lat.sequence[i]``.
@@ -187,23 +196,52 @@ class MatchState:
     failure_reason: str = ""
     _r_cache: Dict[Tuple[OpticElement, OpticElement], np.ndarray] = field(default_factory=dict)
 
-    def twiss_at(self, element: OpticElement) -> Twiss:
-        """Return Twiss at a given element for this evaluation state."""
+    def twiss_at(self, element: OpticElement, occurrence: int | None = None) -> Twiss:
+        """Return exit Twiss at one lattice occurrence of ``element``.
 
-        if element not in self.twiss_by_element:
-            raise ValueError(f"Element '{getattr(element, 'id', element)}' not found in twiss map")
-        return self.twiss_by_element[element]
+        ``occurrence`` is zero-based among repeated appearances of the same
+        object. If it is omitted, the element must occur exactly once.
+        """
+
+        index = self.lat.resolve_element_index(element, occurrence=occurrence)
+        if index >= len(self.twiss_sequence):
+            raise ValueError(
+                f"Twiss at lattice index {index} is unavailable because propagation "
+                "did not reach that element."
+            )
+        return self.twiss_sequence[index]
+
+    def twisses_at(self, element: OpticElement) -> List[Twiss]:
+        """Return exit Twiss values for every occurrence of ``element``."""
+
+        indices = self.lat.find_element_indices(element)
+        if not indices:
+            raise ValueError(
+                f"Element '{getattr(element, 'id', element)}' is not present in lattice.sequence."
+            )
+        if indices[-1] >= len(self.twiss_sequence):
+            raise ValueError("Twiss values are unavailable for one or more element occurrences.")
+        return [self.twiss_sequence[index] for index in indices]
 
     def r_matrix(self, start: OpticElement, end: OpticElement) -> np.ndarray:
         """Return cached (or lazily computed) transfer matrix between elements.
 
         This avoids repeated ``lat.transfer_maps`` calls when several targets
-        or objectives request the same ``R`` block in one evaluation.
+        or objectives request the same ``R`` block in one evaluation. Both
+        boundary elements are included, and the reference energy is taken at
+        the entrance of ``start``, including any upstream energy gain.
         """
 
         key = (start, end)
         if key not in self._r_cache:
-            _b, r_mat, _t = self.lat.transfer_maps(energy=self.twiss_start.E, start=start, stop=end)
+            start_index = 0 if start is None else self.lat.resolve_element_index(start)
+            if start_index > len(self.twiss_sequence):
+                raise ValueError(
+                    f"Entrance energy at lattice index {start_index} is unavailable "
+                    "because propagation did not reach the preceding element."
+                )
+            energy = self.twiss_start.E if start_index == 0 else self.twiss_sequence[start_index - 1].E
+            _b, r_mat, _t = self.lat.transfer_maps(energy=energy, start=start, stop=end)
             self._r_cache[key] = r_mat
         return self._r_cache[key]
 
@@ -215,6 +253,7 @@ class TargetReport:
     met: bool
     weight: float
     details: Dict[str, Any] = field(default_factory=dict)
+    tol: float = 0.0 # default required, since new fields must be added at the end to preserve backwards compatibility
 
 
 @dataclass
@@ -297,7 +336,7 @@ class FunctionObjective(Objective):
         val = self.func(state)
         arr = np.atleast_1d(np.asarray(val, dtype=float))
         if not np.all(np.isfinite(arr)):
-            return np.array([1.0e6], dtype=float)
+            return np.where(np.isfinite(arr), arr, 1.0e6)
         return arr
 
     def residuals(self, state: MatchState) -> np.ndarray:
@@ -389,6 +428,9 @@ class Target:
         active: bool = True,
         tag: str = "",
     ):
+        if not tol >=0:
+            raise ValueError(f"tol must be positive not {tol}")
+
         self.name = name or self.__class__.__name__
         self.weight = float(weight)
         self.tol = float(tol)
@@ -396,6 +438,7 @@ class Target:
         self.tag = tag
 
     def residuals(self, state: MatchState) -> np.ndarray:
+        """Returns array of residuals. Residuals are set to zero to indicate that they meet the tolerance."""
         raise NotImplementedError
 
     def report(self, state: MatchState) -> TargetReport:
@@ -406,10 +449,12 @@ class Target:
             residual_norm=rnorm,
             met=bool(np.all(np.abs(residuals) < 1.0e-12)),
             weight=self.weight,
+            tol=self.tol,
             details={},
         )
 
     def weighted_residuals(self, state: MatchState) -> np.ndarray:
+        """Returns array of weighted residuals. Residuals are set to zero to indicate that they meet the tolerance."""
         return np.sqrt(self.weight) * np.atleast_1d(self.residuals(state)).astype(float)
 
 
@@ -445,6 +490,7 @@ class TwissTarget(Target):
             residual_norm=abs(r),
             met=abs(r) < 1.0e-12,
             weight=self.weight,
+            tol=self.tol,
             details={
                 "type": "twiss",
                 "element": getattr(self.element, "id", None),
@@ -459,8 +505,9 @@ class TwissTarget(Target):
 class TwissDifferenceTarget(Target):
     """Target difference of one Twiss quantity between two elements.
 
-    For phase quantities (``mux``, ``muy``), ``wrap_phase=True`` can be used
-    to treat differences modulo ``2*pi`` for equality constraints.
+    For phase quantities (``mux``, ``muy``), ``wrap_phase=True`` treats exit-to-exit
+    differences modulo ``2*pi`` for equality constraints. For an inclusive
+    entrance-of-start to exit-of-end phase target, use ``PhaseAdvanceTarget``.
     """
 
     def __init__(
@@ -505,6 +552,7 @@ class TwissDifferenceTarget(Target):
             residual_norm=abs(r),
             met=abs(r) < 1.0e-12,
             weight=self.weight,
+            tol=self.tol,
             details={
                 "type": "twiss_delta",
                 "start": getattr(self.start, "id", None),
@@ -578,6 +626,7 @@ class TwissPeriodicityTarget(Target):
             residual_norm=abs(r),
             met=abs(r) < 1.0e-12,
             weight=self.weight,
+            tol=self.tol,
             details={
                 "type": "twiss_periodic",
                 "start": getattr(self.start, "id", "twiss_start"),
@@ -623,6 +672,7 @@ class GlobalTwissTarget(Target):
             residual_norm=float(np.linalg.norm(residuals)),
             met=bool(np.all(np.abs(residuals) < 1.0e-12)),
             weight=self.weight,
+            tol=self.tol,
             details={
                 "type": "global_twiss",
                 "quantity": self.quantity,
@@ -630,6 +680,120 @@ class GlobalTwissTarget(Target):
                 "relation": self.relation,
                 "min": float(np.min(vals)) if len(vals) else np.nan,
                 "max": float(np.max(vals)) if len(vals) else np.nan,
+            },
+        )
+
+
+class PhaseAdvanceTarget(Target):
+    """Target propagated Twiss phase from entrance of start to exit of end.
+
+    Both boundary elements are included. The phase depends on the propagated
+    entrance Twiss.
+    """
+
+    def __init__(
+        self,
+        start: Optional[OpticElement],
+        end: Optional[OpticElement],
+        plane: str,
+        value: float,
+        periodicity: float = 2.0 * np.pi,
+        **kwargs: Any,
+    ):
+        """
+        Target phase advance within a lattice section between start and end elements.
+
+        Parameters
+        ----------
+        start : OpticElement or None
+            The starting element, whose entrance Twiss defines the initial phase.
+        end : OpticElement or None
+            The ending element, whose exit Twiss defines the final phase.
+        plane : str
+            The transverse plane, either "x" or "y".
+        value : float
+            Finite real target phase in radians, matched modulo ``periodicity``.
+        periodicity : float, optional
+            Finite positive period in radians, by default ``2*pi``. Use ``pi``
+            when phases separated by half a turn should be equivalent.
+
+        Each boundary must identify a unique lattice occurrence. Repeated
+        elements inside the section are allowed. ``start=end`` includes the
+        entire element. ``None`` selects the corresponding lattice boundary.
+        """
+        super().__init__(**kwargs)
+        plane = str(plane).strip().lower()
+        if plane not in {"x", "y"}:
+            raise ValueError(f"Unsupported plane '{plane}'. Expected 'x' or 'y'.")
+        if np.iscomplexobj(value):
+            raise ValueError(
+                "Phase advance requires a finite real value in radians."
+            )
+        value = _as_float(value, "phase_advance.value")
+        if np.iscomplexobj(periodicity):
+            raise ValueError("Phase advance periodicity must be finite and positive real")
+        periodicity = _as_float(periodicity, "phase_advance.periodicity")
+        if not np.isfinite(value):
+            raise ValueError("Phase advance value must be finite")
+        if not np.isfinite(periodicity) or periodicity <= 0.0:
+            raise ValueError("Phase advance periodicity must be finite and positive")
+
+        self.start = start
+        self.end = end
+        self.plane = plane
+        self.value = value
+        self.periodicity = periodicity
+
+    def _actual(self, state: MatchState) -> float:
+        if not state.lat.sequence:
+            raise ValueError("No elements in sequence.")
+        start_index = (
+            0 if self.start is None else state.lat.resolve_element_index(self.start)
+        )
+        end_index = (
+            len(state.lat.sequence) - 1
+            if self.end is None else state.lat.resolve_element_index(self.end)
+        )
+        if end_index < start_index:
+            raise ValueError("Phase advance end element appears before start element")
+        if end_index >= len(state.twiss_sequence):
+            raise ValueError(
+                "Twiss values are unavailable because propagation did not reach the end element"
+            )
+        entrance = (
+            state.twiss_start if start_index == 0 else state.twiss_sequence[start_index - 1]
+        )
+        v0 = float(getattr(entrance, f"mu{self.plane}"))
+        v1 = float(getattr(state.twiss_sequence[end_index], f"mu{self.plane}"))
+        return v1 - v0
+
+    def residuals(self, state: MatchState) -> np.ndarray:
+        actual = self._actual(state)
+        diff = _diff_mod(actual, self.value, self.periodicity)
+        r = _residual_scalar(diff, 0.0, "==", self.tol)
+        return np.array([r], dtype=float)
+
+    def report(self, state: MatchState) -> TargetReport:
+        actual = self._actual(state)
+        r = float(self.residuals(state)[0])
+        return TargetReport(
+            name=self.name,
+            residual_norm=abs(r),
+            met=abs(r) < 1.0e-12,
+            weight=self.weight,
+            tol=self.tol,
+            details={
+                "type": "phase_advance",
+                "start": getattr(self.start, "id", None),
+                "end": getattr(self.end, "id", None),
+                "plane": self.plane,
+                "actual": actual,
+                "target": self.value,
+                "actual_mod_periodicity": _diff_mod(actual, 0.0, self.periodicity),
+                "target_mod_periodicity": _diff_mod(self.value, 0.0, self.periodicity),
+                "relation": "==",
+                "periodicity": self.periodicity,
+                "diff_mod_periodicity": _diff_mod(actual, self.value, self.periodicity),
             },
         )
 
@@ -672,6 +836,7 @@ class RMatrixElementTarget(Target):
             residual_norm=abs(r),
             met=abs(r) < 1.0e-12,
             weight=self.weight,
+            tol=self.tol,
             details={
                 "type": "r_matrix",
                 "start": getattr(self.start, "id", None),
@@ -728,7 +893,10 @@ class RMatrixBlockTarget(Target):
         r_mat = state.r_matrix(self.start, self.end)
         actual = r_mat[np.ix_(self.rows, self.cols)]
         diff = actual - self.target_matrix
-        return diff.ravel().astype(float)
+        return np.asarray(
+            [_residual_scalar(float(v), 0.0, "==", self.tol) for v in diff.ravel()],
+            dtype=float,
+        )
 
     def report(self, state: MatchState) -> TargetReport:
         residuals = self.residuals(state)
@@ -737,6 +905,7 @@ class RMatrixBlockTarget(Target):
             residual_norm=float(np.linalg.norm(residuals)),
             met=bool(np.all(np.abs(residuals) < 1.0e-12)),
             weight=self.weight,
+            tol=self.tol,
             details={
                 "type": "r_matrix_block",
                 "start": getattr(self.start, "id", None),
@@ -767,6 +936,7 @@ class TotalLengthTarget(Target):
             residual_norm=abs(r),
             met=abs(r) < 1.0e-12,
             weight=self.weight,
+            tol=self.tol,
             details={
                 "type": "total_length",
                 "actual": actual,
@@ -1095,6 +1265,9 @@ class MatchProblem:
             ``relation == "=="``. If ``True``, residual is wrapped to
             ``[-pi, pi]`` so phase-equivalent targets differing by ``2*pi`` are
             treated as equal.
+
+        This is an exit-to-exit difference. Use :meth:`target_phase_advance`
+        for an inclusive entrance-of-start to exit-of-end phase target.
         """
 
         return self.add_target(
@@ -1106,6 +1279,51 @@ class MatchProblem:
                 relation=relation,
                 wrap_phase=wrap_phase,
                 name=name or f"{quantity}@{getattr(end, 'id', end)}-{getattr(start, 'id', start)}",
+                weight=weight,
+                tol=tol,
+                active=active,
+                tag=tag,
+            )
+        )
+
+    def target_phase_advance(
+        self,
+        start: Optional[OpticElement],
+        end: Optional[OpticElement],
+        plane: str,
+        value: float,
+        name: Optional[str] = None,
+        weight: float = 1.0,
+        tol: float = 0.0,
+        active: bool = True,
+        tag: str = "",
+        *,
+        periodicity: float = 2.0 * np.pi,
+    ) -> PhaseAdvanceTarget:
+        """Constrain propagated Twiss phase over an inclusive lattice section.
+
+        start, end:
+            Phase is measured from the entrance of ``start`` to the exit of
+            ``end``. Each boundary must be a unique occurrence, and ``end``
+            must not precede ``start``. ``None`` selects the lattice boundary.
+        plane:
+            ``"x"`` or ``"y"``.
+        value:
+            Finite real target in radians. The phase depends on the entrance
+            Twiss, which can change during optimization.
+        periodicity:
+            Finite positive period in radians, supplied by keyword. Defaults
+            to ``2*pi``; use ``pi`` to identify half-turn-equivalent phases.
+        """
+
+        return self.add_target(
+            PhaseAdvanceTarget(
+                start=start,
+                end=end,
+                plane=plane,
+                value=value,
+                periodicity=periodicity,
+                name=name or f"phase_{plane}@{getattr(start, 'id', start)}->{getattr(end, 'id', end)}",
                 weight=weight,
                 tol=tol,
                 active=active,
@@ -1286,8 +1504,9 @@ class MatchProblem:
 
         tw_seed = Twiss(self.twiss0)
         if self.periodic:
-            tw_periodic = self.lat.periodic_twiss(tw_seed)
-            if tw_periodic is None:
+            try:
+                tw_periodic = self.lat.periodic_twiss(tw_seed)
+            except UnstableLatticeError:
                 return MatchState(
                     lat=self.lat,
                     twiss_start=tw_seed,
@@ -1303,12 +1522,17 @@ class MatchProblem:
         tw.s = 0.0
         twiss_by_element: Dict[OpticElement, Twiss] = {}
         twiss_sequence: List[Twiss] = []
+        element_counts: Dict[int, int] = {}
+        for elem in self.lat.sequence:
+            identity = id(elem)
+            element_counts[identity] = element_counts.get(identity, 0) + 1
 
         try:
             for elem in self.lat.sequence:
                 for tm in elem.first_order_tms:
                     tw = tm * tw
-                twiss_by_element[elem] = tw
+                if element_counts[id(elem)] == 1:
+                    twiss_by_element[elem] = tw
                 twiss_sequence.append(tw)
             return MatchState(
                 lat=self.lat,
@@ -1350,7 +1574,7 @@ class MatchProblem:
 
         arr = np.asarray(residuals, dtype=float)
         if not np.all(np.isfinite(arr)):
-            return np.array([1.0e9], dtype=float)
+            return np.where(np.isfinite(arr), arr, 1.0e9)
         return arr
 
     def _build_target_reports(self, state: MatchState) -> List[TargetReport]:
@@ -1365,6 +1589,7 @@ class MatchProblem:
                         residual_norm=np.inf,
                         met=False,
                         weight=target.weight,
+                        tol=target.tol,
                         details={"error": str(exc)},
                     )
                 )
@@ -1414,6 +1639,7 @@ class MatchProblem:
         tol: float = 1.0e-8,
         verbose: bool = False,
         restore_if_fail: bool = False,
+        strict_success: bool = True,
     ) -> MatchResult:
         """Run numerical optimization and return the best found solution.
 
@@ -1426,13 +1652,20 @@ class MatchProblem:
             ``lbfgsb``, ``l-bfgs-b``, ``slsqp``.
             Bound constraints are not supported by ``ls_lm``, ``bfgs``, ``cg``.
             If any active variable has finite bounds and solver has no bound
-            support, :class:`ValueError` is raised.
+            support, :class:`ValueError` is raised. If the initial optics fails,
+            least squares uses the norm of the residuals for the entire solve.
+            This keeps the sum-of-squares merit defined when vector objectives
+            can only be evaluated after a later trial reaches stable optics.
         max_iter:
             Maximum iterations/function evaluations depending on solver.
         tol:
             Scalar tolerance forwarded to the underlying SciPy solver.
         restore_if_fail:
             If ``True`` and solve fails, restore initial variable values.
+        strict_success:
+            If ``True`` perform additional checks like checking if all targets
+            are met. Non-strict means that the status of the numerical optimizer
+            is forwarded only.
         """
 
         active_vars = self._active_variables()
@@ -1488,19 +1721,32 @@ class MatchProblem:
             for i, var in enumerate(active_vars):
                 var.set(float(x[i]))
 
+        solver_key = solver.strip().lower()
+        ls_methods = {"ls_trf": "trf", "ls_dogbox": "dogbox", "ls_lm": "lm", "least_squares": "trf"}
+        initial_failed = None
+        residual_count = 1
+
         def _residual_fun(x: np.ndarray) -> np.ndarray:
+            nonlocal initial_failed, residual_count
             _apply_x(x)
             state = self._compute_state()
-            return self._build_residual_vector(state)
+            if initial_failed is None:
+                initial_failed = state.failed
+            if initial_failed and solver_key in ls_methods:
+                # At an unstable seed we cannot know a user objective's output
+                # dimension. Its norm retains the merit and has a fixed size.
+                # LM requires at least as many rows as varying parameters.
+                combined = np.zeros(x.size if solver_key == "ls_lm" else 1)
+                combined[0] = np.linalg.norm(self._build_residual_vector(state))
+                return combined
+            if state.failed:
+                return np.full(residual_count, 1.0e9)
+            residuals = self._build_residual_vector(state)
+            residual_count = residuals.size
+            return residuals
 
-        solver_key = solver.strip().lower()
-        if solver_key in {"ls_trf", "ls_dogbox", "ls_lm", "least_squares"}:
-            ls_method = {
-                "ls_trf": "trf",
-                "ls_dogbox": "dogbox",
-                "ls_lm": "lm",
-                "least_squares": "trf",
-            }[solver_key]
+        if solver_key in ls_methods:
+            ls_method = ls_methods[solver_key]
 
             if ls_method == "lm" and has_bounds:
                 raise ValueError(
@@ -1576,6 +1822,19 @@ class MatchProblem:
         if not np.isfinite(merit_eval):
             merit_eval = merit
 
+        if strict_success:
+            unmet = [report for report in target_reports if not report.met]
+            if success and _state.failed:
+                success = False
+                message = f"Matching failed: {_state.failure_reason}. Solver reported: {message}"
+            elif success and unmet:
+                success = False
+                unmet_str = "\n - ".join(f"{t.name}: {t!r}" for t in unmet)
+                message = (
+                    f"Matching failed because some targets were not met:\n - {unmet_str}\n"
+                    f"This is a consequence of the strict success requirement. The solver reports:\n{message}"
+                )
+
         if restore_if_fail and not success:
             _apply_x(x_saved)
             merit_eval, target_reports, objective_reports, _state = self.evaluate()
@@ -1603,6 +1862,7 @@ __all__ = [
     "TwissTarget",
     "TwissDifferenceTarget",
     "TwissPeriodicityTarget",
+    "PhaseAdvanceTarget",
     "GlobalTwissTarget",
     "RMatrixElementTarget",
     "RMatrixBlockTarget",

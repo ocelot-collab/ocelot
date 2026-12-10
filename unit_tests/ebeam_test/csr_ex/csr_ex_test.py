@@ -1,5 +1,19 @@
 """Test of the demo file demos/ebeam/csr_ex.py"""
 
+import numpy as np
+from ocelot.cpbd.beam.analysis import get_current
+from ocelot.cpbd.csr import CSR
+from ocelot.cpbd.elements.bend import Bend
+from ocelot.cpbd.elements.drift import Drift
+from ocelot.cpbd.elements.undulator import Undulator
+from ocelot.cpbd.magnetic_lattice import MagneticLattice
+from ocelot.cpbd.navi import Navigator
+from ocelot.cpbd.optics import lattice_transfer_map
+from ocelot.cpbd.track import track
+from ocelot.cpbd.transformations.second_order import SecondTM
+from ocelot.utils.acc_utils import chicane_RTU
+
+
 from csr_ex_conf import *
 from unit_tests.params import *
 import os
@@ -37,7 +51,6 @@ def test_lattice_transfer_map_RT(lattice, p_array, parameter, update_ref_values=
             if elem.__class__ == Bend:
                 elem.tilt = np.pi / 2
 
-        lattice.update_transfer_maps()
 
     r_matrix = lattice_transfer_map(lattice, 0.0)
     result1 = check_value(r_matrix[4, 5], r56, tolerance=1.0e-14, assert_info=" R56 ")
@@ -97,7 +110,6 @@ def test_track_without_csr_tilted(lattice, p_array, parameter=None, update_ref_v
         if elem.__class__ == Bend:
             elem.tilt = np.pi / 2
 
-    lattice.update_transfer_maps()
     navi = Navigator(lattice)
     navi.unit_step = 0.05
     tws_track_wo, p_array_wo = track(lattice, p_array, navi)
@@ -128,7 +140,6 @@ def test_track_without_csr_rotated(lattice, p_array, parameter=None, update_ref_
         if elem.__class__ == Bend:
             elem.tilt = tilt
 
-    lattice_copy.update_transfer_maps()
 
     tws_track_tilted, p_array_wo_tilted = track(lattice_copy, p_array_copy, navi)
 
@@ -136,8 +147,6 @@ def test_track_without_csr_rotated(lattice, p_array, parameter=None, update_ref_
     for elem in lattice.sequence:
         if elem.__class__ == Bend:
             elem.tilt = 0
-
-    lattice.update_transfer_maps()
 
     navi = Navigator(lattice)
     navi.unit_step = 0.05
@@ -170,8 +179,6 @@ def test_track_with_csr(lattice, p_array, parameter, update_ref_values=False):
         if elem.__class__ == Bend:
             elem.tilt = tilt
 
-    lattice.update_transfer_maps()
-
     csr = CSR()
     csr.traj_step = 0.0002
     csr.apply_step = 0.0005
@@ -197,7 +204,10 @@ def test_track_with_csr(lattice, p_array, parameter, update_ref_values=False):
     result1 = check_dict(tws_track, tws_track_p_array_ref['tws_track'], TOL, assert_info=' tws_track - ')
     if parameter == 1:
         result1 = [None]
-    result2 = check_dict(p, tws_track_p_array_ref['p_array'], TOL, assert_info=' p_array - ')
+    # Cancellation near x=0 leaves differences of order 1e-16 m between
+    # numerical-library builds. Keep the relative check with a 1e-15 floor.
+    result2 = check_dict(p, tws_track_p_array_ref['p_array'], TOL,
+                         assert_info=' p_array - ', absolute_tolerance=1e-15)
     assert check_result(result1+result2)
 
 

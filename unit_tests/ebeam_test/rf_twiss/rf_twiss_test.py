@@ -1,5 +1,12 @@
 """Test of the demo file demos/ebeam/rf_twiss.py"""
 
+from ocelot.cpbd.beam.core import Beam, Twiss
+from ocelot.cpbd.elements.cavity import Cavity
+from ocelot.cpbd.navi import Navigator
+from ocelot.cpbd.optics import lattice_transfer_map, twiss
+from ocelot.cpbd.track import track
+
+
 from rf_twiss_conf import *
 from unit_tests.params import *
 import os
@@ -30,7 +37,7 @@ def test_lattice_transfer_map(lattice, p_array, parameter=None, update_ref_value
 
 @pytest.mark.parametrize('parameter', [0, 1])
 def test_lattice_r_t_maps_wo_coupler(lattice, p_array, parameter, update_ref_values=False):
-    """R maxtrix test"""
+    """Check lattice R and T with RF coupler kicks enabled (0) and disabled (1)."""
     if parameter == 0:
         for elem in lattice.sequence:
             if elem.__class__ is Cavity:
@@ -66,7 +73,10 @@ def test_lattice_r_t_maps_wo_coupler(lattice, p_array, parameter, update_ref_val
     matrices_ref = json_read(REF_RES_DIR + sys._getframe().f_code.co_name + str(parameter) + '.json')
 
     result = check_matrix(r_matrix, matrices_ref["r"], TOL, assert_info=' r_matrix - ')
-    result2 = check_matrix(lattice.T, matrices_ref["t"], TOL, assert_info=' t_matrix - ', numerical_zero=1e-12)
+    # The small residual T[y, py, py] in this chicane cancels to about
+    # -3.866e-12. Equivalent tensor contraction orders differ at about 1e-16.
+    result2 = check_matrix(lattice.T, matrices_ref["t"], TOL, assert_info=' t_matrix - ',
+                           numerical_zero=1e-12, absolute_tolerance=1e-15)
     assert check_result(result + result2)
 
 

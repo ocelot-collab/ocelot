@@ -1,13 +1,9 @@
+import logging
 import numpy as np
 from copy import deepcopy
 from typing import TypeVar
 
 import ocelot.common.globals as glb
-from ocelot.common.ocelog import *
-from . import analysis
-from . import beam_utils
-from . import noise
-from . import core
 
 _logger = logging.getLogger(__name__)
 
@@ -100,17 +96,25 @@ class ParticleArray:
         self.delete_particles(p_idxs)
         return p_idxs
 
-    def __getitem__(self, idx):
+    def __getitem__(self, idx: int | slice) -> "Particle | ParticleArray":
+        """Extract a particle or a subset with the same reference energy and position.
+
+        Slices share coordinate and charge arrays with the original beam and
+        start fresh loss records with particle indices local to the subset.
+        """
         if isinstance(idx, slice):
             result = ParticleArray()
             result.rparticles = self.rparticles[..., idx]
             result.q_array = self.q_array[idx]
+            result.s = self.s
+            result.E = self.E
+            result.lost_particle_recorder = result.LostParticleRecorder(result.n)
             return result
 
         return Particle(x=self.rparticles[0, idx], px=self.rparticles[1, idx],
                         y=self.rparticles[2, idx], py=self.rparticles[3, idx],
                         tau=self.rparticles[4, idx], p=self.rparticles[5, idx],
-                        s=self.s)
+                        s=self.s, E=self.E, q=self.q_array[idx])
 
     def __setitem__(self, idx, p):
         self.rparticles[0, idx] = p.x
@@ -119,6 +123,7 @@ class ParticleArray:
         self.rparticles[3, idx] = p.py
         self.rparticles[4, idx] = p.tau
         self.rparticles[5, idx] = p.p
+        self.q_array[idx] = p.q
         self.s = p.s
 
     def list2array(self, p_list):
@@ -147,6 +152,7 @@ class ParticleArray:
             p.p = self.rparticles[5, i]
             p.E = self.E
             p.s = self.s
+            p.q = self.q_array[i]
         return p_list
 
     def size(self):
@@ -183,7 +189,7 @@ class ParticleArray:
         return np.shape(self.rparticles)[1]
 
     @property
-    def pz(self) -> float:
+    def pz(self) -> np.ndarray:
         """pz/p0 - the z-components of the macroparticle momenta normalised with
         respect to the reference momentum p0."""
         return np.sqrt((self.momenta / self.p0c) ** 2 - self.px() ** 2 - self.py() ** 2)
@@ -194,22 +200,22 @@ class ParticleArray:
         return np.sqrt(self.E ** 2 - glb.m_e_GeV ** 2)
 
     @property
-    def energies(self) -> float:
+    def energies(self) -> np.ndarray:
         """Get all macroparticle energies in GeV."""
         return self.p() * self.p0c + self.E
 
     @property
-    def momenta(self) -> float:
+    def momenta(self) -> np.ndarray:
         """Get all macroparticle momenta in GeV/c."""
         return np.sqrt(self.energies ** 2 - glb.m_e_GeV ** 2)
 
     @property
-    def gamma(self) -> float:
+    def gamma(self) -> np.ndarray:
         """Get all macroparticle relativistic gamma factors."""
         return self.energies / glb.m_e_GeV
 
     @property
-    def beta(self) -> float:
+    def beta(self) -> np.ndarray:
         """Get all macroparticle relativistic betas (v/c)."""
         return np.sqrt(1 - self.gamma ** -2)
 
@@ -285,22 +291,20 @@ class ParticleArray:
         self.q_array = np.delete(self.q_array, index, 0)
 
     def rescale2energy(self, energy):
-        """
-        Method to rescale beam coordinates with new energy
+        """Set the reference energy [GeV], keeping physical Px, Py and E_i - E_ref.
 
-        :param energy: new energy
-        :return:
+        Each particle's total energy shifts by the change in reference energy.
+        Use LatticeEnergyProfile to preserve the particles' total energies.
         """
-        Ei = self.E
-        betai = np.sqrt(1 - (glb.m_e_GeV / Ei) ** 2)
-        Ef = energy
-        betaf = np.sqrt(1 - (glb.m_e_GeV / Ef) ** 2)
-
-        self.E = Ef
-        Rnn = Ei * betai / (Ef * betaf)
-        self.px()[:] = Rnn * self.px()[:]
-        self.py()[:] = Rnn * self.py()[:]
-        self.p()[:] = Rnn * self.p()[:]
+        if not np.isfinite(self.E) or self.E <= glb.m_e_GeV:
+            raise ValueError("The old reference energy must exceed the electron rest energy.")
+        if not np.isfinite(energy) or energy <= glb.m_e_GeV:
+            raise ValueError("The new reference energy must exceed the electron rest energy.")
+        momentum_scale = self.p0c / np.sqrt(energy**2 - glb.m_e_GeV**2)
+        self.px()[:] *= momentum_scale
+        self.py()[:] *= momentum_scale
+        self.p()[:] *= momentum_scale
+        self.E = energy
 
     def __str__(self):
         val = "ParticleArray: \n"
@@ -361,6 +365,7 @@ class ParticleArray:
         - Twiss
             The Twiss parameters computed from the filtered particle array.
         """
+        from . import analysis
         tws = analysis.get_envelope(self, tws_i=tws_i, bounds=bounds, slice=slice, auto_disp=auto_disp)
         return tws
 
@@ -376,6 +381,8 @@ class ParticleArray:
         :param filter_iter: 2, filter parameter in the func: simple_filter
         :return: Twiss
         """
+        from . import analysis
+        from . import core
         tws = core.Twiss()
         slice_params = analysis.global_slice_analysis(self, nparts_in_slice=nparts_in_slice, smooth_param=smooth_param,
                                              filter_base=filter_base, filter_iter=filter_iter)
@@ -405,6 +412,7 @@ class ParticleArray:
         :return: np.array(Nx2), where s = B[:, 0], I = B[:, 1]
         """
         if num_bins is None:
+            from . import analysis
             sigma = np.std(self.tau()) / 10.
             q0 = np.sum(self.q_array)
             relgamma = self.E / glb.m_e_GeV
@@ -412,6 +420,7 @@ class ParticleArray:
             v = relbeta * glb.speed_of_light
             B = analysis.s_to_cur(self.tau(), sigma, q0, v)
         else:
+            from . import analysis
             s, I = analysis.get_current(self, num_bins=num_bins)
             B = np.column_stack((s, I))
         return B
@@ -443,6 +452,7 @@ class ParticleArray:
         """
         if rng is None:
             rng = np.random.default_rng()
+        from . import noise
         tau = self.tau()
         if inv_cdf is None:
             inv_cdf = noise.make_inverse_cdf_from_samples(tau, bins=500)
@@ -474,6 +484,7 @@ class ParticleArray:
         """
         if rng is None:
             rng = np.random.default_rng()
+        from . import noise
 
         coord_map = {
             "x": (0, self.x().std()),
@@ -526,6 +537,7 @@ class ParticleArray:
         ParticleArray
             This particle array instance after matching.
         """
+        from . import beam_utils
         x_opt = [tws.alpha_x, tws.beta_x, tws.mux]
         y_opt = [tws.alpha_y, tws.beta_y, tws.muy]
         beam_utils.beam_matching(self, bounds, x_opt, y_opt, remove_offsets, slice)
@@ -565,4 +577,3 @@ class Particle:
     def multiply_with_tm(self, tm: 'TransferMap', length):
         tm.apply(self)
         return deepcopy(self)
-

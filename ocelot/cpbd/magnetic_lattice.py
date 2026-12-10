@@ -1,27 +1,23 @@
 from __future__ import annotations
 
+from ocelot.cpbd import beam
 from ocelot.cpbd.elements.optic_element import OpticElement
 from ocelot.cpbd.elements.element import Element
 from ocelot.cpbd.elements.marker import Marker
 from ocelot.cpbd.elements.drift import Drift
 from ocelot.cpbd.elements.monitor import Monitor
-from ocelot.cpbd.elements.undulator import Undulator
 from ocelot.cpbd.elements.unknown_element import UnknownElement
 from ocelot.cpbd.elements.matrix import Matrix
-from ocelot.cpbd.elements.bend import Bend
-from ocelot.cpbd.elements.sbend import SBend
-from ocelot.cpbd.elements.rbend import RBend
-from ocelot.cpbd.latticeIO import LatticeIO
+from ocelot.cpbd.transformations.kick import KickTM
+from ocelot.cpbd.transformations.second_order import SecondTM
 from ocelot.cpbd.transformations.transfer_map import TransferMap
-from ocelot.cpbd.optics import lattice_transfer_map, periodic_twiss
 from ocelot.cpbd.tm_utils import transfer_maps_mult
 from ocelot.common.globals import m_e_GeV
-from ocelot.cpbd.beam import Twiss
 
 import logging
 import re
 from collections import defaultdict
-from typing import Mapping, Sequence, Tuple, Callable, Any, Generator, Iterator, Type, TypeVar, List
+from typing import Mapping, Sequence, Tuple, Callable, Any, Generator, Iterator, Type, TypeVar, List, Literal
 import numpy as np
 
 _logger = logging.getLogger(__name__)
@@ -78,6 +74,10 @@ def merger(lat, remaining_types=None, remaining_elems=None, init_energy=0.):
     """
     Function to compress the lattice excluding elements by type or by individual elements
 
+    Each merged Matrix stores the source lattice's transfer-map expansion about
+    the orbit reached from zero entrance coordinates. The returned lattice keeps
+    the tracking methods of the retained elements and the order of each merged map.
+
     :param lat: MagneticLattice
     :param remaining_types: list, the type of the elements which needed to be untouched
                             others will be "compress" to Matrix element
@@ -105,30 +105,34 @@ def merger(lat, remaining_types=None, remaining_elems=None, init_energy=0.):
 
     seq = []
     E = init_energy
+    orbit = np.zeros((6, 1))
     for elem_list in lattice_analysis:
-        if len(elem_list) == 1:
-            for tm in elem_list[0].tms:
-                E += tm.get_delta_e()
-            seq.append(elem_list[0])
-        elif len(elem_list) == 0:
+        if not elem_list:
             continue
+        entrance_orbit = orbit
+        orbit, R, T = lat._transfer_maps(elem_list, E, entrance_orbit)
+        delta_e = sum(tm.get_delta_e() for elem in elem_list for tm in elem.tms)
+        E += delta_e
+        if len(elem_list) == 1:
+            seq.append(elem_list[0])
         else:
-            magnetic_elems = [elem for elem in elem_list if elem.__class__ not in [Marker, Drift, Monitor]]
-            if len(magnetic_elems) == 0:
-                total_len = np.sum([elem.l for elem in elem_list])
-                d = Drift(l=total_len)
-                seq.append(d)
-            else:
-                delta_e = np.sum([tm.get_delta_e() for elem in elem_list for tm in elem.tms])
-                lattice = MagneticLattice(elem_list, method=lat.method)
-                m = Matrix()
-                m.b, m.r, m.t = lattice.transfer_maps(energy=E)
-                m.l = lattice.totalLen
-                m.delta_e = delta_e
-                E += delta_e
-                seq.append(m)
+            length = sum(elem.l for elem in elem_list)
+            if all(type(elem) in (Marker, Drift, Monitor) for elem in elem_list):
+                drift_methods = {type(elem.tms[0]) for elem in elem_list if elem.l}
+                if len(drift_methods) <= 1:
+                    seq.append(Drift(l=length, tm=next(iter(drift_methods), TransferMap)))
+                    continue
 
-    new_lat = MagneticLattice(seq, method=lat.method)
+            # The section map takes deviations from its entrance orbit.
+            # Matrix takes absolute coordinates, so prepend x -> x - orbit_in.
+            m = Matrix(l=length, delta_e=delta_e, tm=SecondTM if T.any() else TransferMap)
+            m.b, m.r, m.t = transfer_maps_mult(
+                -entrance_orbit, np.eye(6), np.zeros((6, 6, 6)), orbit, R, T)
+            seq.append(m)
+
+    # Family-wide defaults could change a retained element or discard the
+    # quadratic terms of a generated Matrix. Each element already has its map.
+    new_lat = MagneticLattice(seq, method={})
     _logger.debug("element numbers after: " + str(len(new_lat.sequence)))
     return new_lat
 
@@ -178,7 +182,10 @@ class MagneticLattice:
 
             Example:
                 ```python
-                from ocelot import *
+                from ocelot import (
+                    KickTM, MagneticLattice, Octupole, RungeKuttaTM, SecondTM,
+                    TransferMap, Undulator,
+                )
 
                 method = {"global": TransferMap} # default first order transfer map
                 lat = MagneticLattice(cell, method=method)
@@ -200,7 +207,7 @@ class MagneticLattice:
           [Small Useful Features](https://nbviewer.org/github/ocelot-collab/ocelot/blob/dev/demos/ipython_tutorials/small_useful_features.ipynb).
     """
 
-    def __init__(self, sequence, start: E = None, stop: E = None, method=None):
+    def __init__(self, sequence, start: E | None = None, stop: E | None = None, method=None):
         if method is None:
             method = {'global': TransferMap}
         if isinstance(method, dict):
@@ -212,7 +219,9 @@ class MagneticLattice:
         self.sequence = self.get_sequence_part(start, stop)
 
         self.update_transfer_maps()
+        self._refresh_element_lookup()
 
+    def _refresh_element_lookup(self):
         self._elem_map = {e: e for e in self.sequence}
 
     def __getitem__(self, el):
@@ -226,10 +235,66 @@ class MagneticLattice:
     def totalLen(self):
         return sum([e.l for e in self.sequence])
 
+    def find_element_indices(self, element: E) -> List[int]:
+        """Return all sequence indices containing ``element`` by identity.
+
+        The same element instance may intentionally occur more than once in a
+        lattice.  Element IDs and physics parameters are not used here because
+        neither is required to be unique.
+        """
+
+        return [index for index, candidate in enumerate(self.sequence) if candidate is element]
+
+    def resolve_element_index(self, element: E, occurrence: int | None = None) -> int:
+        """Resolve an element instance to one unambiguous sequence index.
+
+        Parameters
+        ----------
+        element
+            Element instance to locate by identity.
+        occurrence
+            Zero-based occurrence among identity matches.  If omitted, the
+            element must occur exactly once.
+
+        Raises
+        ------
+        ValueError
+            If the element is absent, is ambiguous without ``occurrence``, or
+            the requested occurrence does not exist.
+        TypeError
+            If ``occurrence`` is not an integer or ``None``.
+        """
+
+        indices = self.find_element_indices(element)
+        element_id = getattr(element, "id", repr(element))
+
+        if not indices:
+            raise ValueError(f"Element '{element_id}' is not present in lattice.sequence.")
+
+        if occurrence is None:
+            if len(indices) > 1:
+                raise ValueError(
+                    f"Element '{element_id}' appears {len(indices)} times in lattice.sequence "
+                    f"at indices {indices}. The element instance does not identify a unique "
+                    "lattice occurrence; pass an occurrence where supported or use distinct "
+                    "element instances."
+                )
+            return indices[0]
+
+        if isinstance(occurrence, bool) or not isinstance(occurrence, (int, np.integer)):
+            raise TypeError("occurrence must be a zero-based integer or None")
+        if occurrence < 0 or occurrence >= len(indices):
+            raise ValueError(
+                f"Element '{element_id}' has {len(indices)} occurrence(s) in lattice.sequence; "
+                f"occurrence {occurrence} is out of range."
+            )
+        return indices[int(occurrence)]
+
     def get_sequence_part(self, start: E | None, stop: E | None):
         """
         Return a sub-sequence of elements from `start` to `stop` (inclusive).
-        Raises a ValueError if either element is not found, or if `stop` precedes `start`.
+        Raises a ValueError if either element is absent or repeated, or if
+        `stop` precedes `start`.
 
         Parameters
         ----------
@@ -247,15 +312,8 @@ class MagneticLattice:
         if len(seq) == 0:
             raise ValueError("No elements in sequence.")
 
-        try:
-            id1 = seq.index(start) if start is not None else 0
-        except ValueError:
-            raise ValueError(f"Start element {getattr(start, 'id', start)} not found in lattice.")
-
-        try:
-            id2 = seq.index(stop) if stop is not None else len(seq) - 1
-        except ValueError:
-            raise ValueError(f"Stop element {getattr(stop, 'id', stop)} not found in lattice.")
+        id1 = self.resolve_element_index(start) if start is not None else 0
+        id2 = self.resolve_element_index(stop) if stop is not None else len(seq) - 1
 
         # --- new check: ensure stop is after start ---
         if id2 < id1:
@@ -271,19 +329,22 @@ class MagneticLattice:
     def update_transfer_maps(self):
         for i, element in enumerate(self.sequence):
             # TODO: This belongs to the Element Undulator
-            if element.__class__ == Undulator:
+            if element.__class__.__name__ == "Undulator":
                 if element.field_file is not None:
                     element.l = element.field_map.l * element.field_map.field_file_rep
                     if element.field_map.units == "mm":
                         element.l = element.l * 0.001
 
             tm_class_type = self.method.get(element.__class__)
-            if tm_class_type:
-                element.set_tm(tm_class_type, request_source="explicit")
-            else:
+            source = "explicit"
+            if not tm_class_type:
                 tm_class_type = self.method.get('global')
-                if tm_class_type:
-                    element.set_tm(tm_class_type, request_source="global")
+                source = "global"
+            if tm_class_type:
+                params = {}
+                if tm_class_type is KickTM and element._is_declared_tm(KickTM) and "nkick" in self.method:
+                    params = {**element._kwargs, "nkick": self.method["nkick"]}
+                element.set_tm(tm_class_type, request_source=source, **params)
 
             _logger.debug(f"update: {','.join([tm.__class__.__name__ for tm in element.tms])}")
         return self
@@ -326,30 +387,40 @@ class MagneticLattice:
                 else:
                     self.sequence[i] = drifts[elem.l]
 
-    def save_as_py_file(self, file_name: str, tws0=None, remove_rep_drifts=True, power_supply=False):
+    def save_as_py_file(self, file_name: str, twiss0=None, remove_rep_drifts=True, power_supply=False, **kwargs):
         """
         Saves the lattice to a Python file.
 
         Args:
             file_name (str): The path and name of the Python file where the lattice will be stored.
-            tws0 (Twiss, optional): A `Twiss` object. If provided, the Twiss parameters will be printed at the beginning
-                of the lattice file. Defaults to `None`.
+            twiss0 (Twiss, optional): A `Twiss` object. If provided, the Twiss parameters will be printed at the
+                beginning of the lattice file as the variable ``twiss0``. Defaults to `None`.
             remove_rep_drifts (bool, optional): If `True`, removes repeated drift elements from the lattice.
                 Defaults to `True`.
             power_supply (bool, optional): If `True`, writes the power supply IDs into the file. Defaults to `False`.
+            **kwargs: Accepts the old keyword ``tws0`` for backward compatibility. Passing both ``twiss0`` and
+                ``tws0`` raises a `ValueError`. Any other keyword raises a `TypeError`.
 
         Returns:
             None
         """
-        LatticeIO.save_lattice(self, tws0=tws0, file_name=file_name, remove_rep_drifts=remove_rep_drifts,
+        from ocelot.cpbd.latticeIO import LatticeIO
+
+        twiss0 = LatticeIO._resolve_twiss0_alias(twiss0, kwargs, "save_as_py_file")
+        LatticeIO.save_lattice(self, twiss0=twiss0, file_name=file_name, remove_rep_drifts=remove_rep_drifts,
                                power_supply=power_supply)
 
-    def transfer_maps(self, energy, output_at_each_step: bool = False, start: E = None,
-                      stop: E = None):
+    def transfer_maps(self, energy, output_at_each_step: bool = False, start: E | None = None,
+                      stop: E | None = None):
         """
         Calculates the zero, first- and second-order transfer maps for the lattice.
 
-        This method computes the full transfer maps (B, R, T) across the lattice or a specified segment.
+        B is the exit orbit of the element maps for zero input at the start of
+        the selected segment. R and T are the linear and quadratic coefficients
+        for perturbations of that input. This composes the polynomial maps exposed
+        by each element (quadratic for SecondTM, first-order design maps otherwise).
+        To linearize a kick or field tracker along its actual orbit, use
+        twiss(..., reference_orbit=particle).
         If `output_at_each_step` is set to `True`, it also returns the intermediate transfer maps after each element.
 
         :param start: (Element, optional): Element from which to start the transfer map calculation. Defaults to beginning.
@@ -360,9 +431,14 @@ class MagneticLattice:
         :return: B, R, T - matrices OR [Bs], [Rs], [Ts], [S] if output_at_each_step = True
         """
         sequence = self.get_sequence_part(start, stop)
+        return self._transfer_maps(sequence, energy, np.zeros((6, 1)), output_at_each_step)
+
+    @staticmethod
+    def _transfer_maps(sequence, energy, entrance_orbit, output_at_each_step=False):
+        """Expand the exit coordinates in deviations from the given entrance orbit."""
         Ra = np.eye(6)
         Ta = np.zeros((6, 6, 6))
-        Ba = np.zeros((6, 1))
+        Ba = entrance_orbit
         Bs, Rs, Ts, S = [], [], [], []
         s_pos = 0.
         E = energy
@@ -399,7 +475,7 @@ class MagneticLattice:
         # Initial Matrices
         M_theta = np.array([[np.cos(theta0), 0, np.sin(theta0)], [0, 1, 0], [-np.sin(theta0), 0, np.cos(theta0)]])
         M_phi = np.array([[1, 0, 0], [0, np.cos(phi0), np.sin(phi0)], [0, -np.sin(phi0), np.cos(phi0)]])
-        from ocelot.common.math_op import get_tilt_matrix
+        from ocelot.common.geometry import get_tilt_matrix
         M_psi = get_tilt_matrix(psi0)
 
         W = M_theta @ M_phi @ M_psi
@@ -543,7 +619,7 @@ class MagneticLattice:
         return to_longlist_convention(mid_phys), to_longlist_convention(end_phys)
 
 
-    def print_sequence(self, start: E = None, stop: E = None):
+    def print_sequence(self, start: E | None = None, stop: E | None = None):
         sequence = self.get_sequence_part(start, stop)
         lines = ["{:<17} {:<15} {:<10} {:<10}".format('id', 'length', 'start', 'end') ]
         s = 0.
@@ -553,11 +629,43 @@ class MagneticLattice:
             lines.append(line)
         return lines
 
-    def periodic_twiss(self, tws=None):
-        tws = Twiss(tws)
-        R = self.transfer_maps(energy=tws.E)[1]
-        tw_periodic = periodic_twiss(tws, R)
-        return tw_periodic
+    def periodic_twiss(
+        self,
+        tws: beam.Twiss | None = None,
+        *,
+        reference_orbit: beam.Particle | Literal["closed"] | None = None,
+    ) -> beam.Twiss:
+        """Return one matched Twiss object at the lattice entrance.
+
+        By default the one-turn design matrix must have uncoupled transverse
+        planes. Pass ``reference_orbit="closed"`` or a particle starting guess
+        to match about a fixed-momentum transverse closed orbit. The optional
+        ``tws`` supplies energy [GeV] and emittances [m rad].
+
+        For samples over the full turn, use :func:`ocelot.cpbd.optics.periodic_twiss`.
+        """
+        if reference_orbit is not None:
+            from ocelot.cpbd.orbit_optics import closed_orbit_optics
+
+            return closed_orbit_optics(self, tws, reference_orbit)[0]
+
+        from ocelot.cpbd.optics import _periodic_twiss_from_matrix
+
+        tws = beam.Twiss(tws)
+        # Match the same design maps used by twiss(). The quadratic lattice
+        # map can include sextupole feed-down along a displaced trajectory.
+        transverse = np.eye(4)
+        dispersion = np.eye(4, 5)  # [A | b] in D_out = A D_in + b
+        energy = tws.E
+        for elem in self.sequence:
+            for tm in elem.first_order_tms:
+                R = tm.get_params(energy).get_rotated_R()
+                delta_e = tm.get_delta_e()
+                transverse = R[:4, :4] @ transverse
+                dispersion = beam.Twiss._design_dispersion_block(R, delta_e) @ dispersion
+                dispersion[:, 4] += R[:4, 5]
+                energy += delta_e
+        return _periodic_twiss_from_matrix(tws, transverse, dispersion)
 
 
 def merge_drifts(cell):

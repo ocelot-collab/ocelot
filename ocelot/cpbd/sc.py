@@ -4,18 +4,20 @@ Created on 27.03.2015
 Revision on 01.06.2017: coordinate transform to the velocity direction
 2019: Added LSC: S. Tomin and I. Zagorodnov
 """
+# Configure optional worker pools before beam and physics-process imports can load them.
+from ocelot.common import conf
+
 import numpy as np
 import scipy.ndimage as ndimage
 import time
-from ocelot.common.globals import *
-from ocelot.cpbd.coord_transform import *
+from ocelot.common.globals import Z0, epsilon_0, m_e_GeV, m_e_eV, pi, speed_of_light
+from ocelot.cpbd.coord_transform import xp_2_xxstg_mad, xxstg_2_xp_mad
 from scipy import interpolate
 import multiprocessing
 from scipy.special import exp1, k1
 from ocelot.cpbd.physics_proc import PhysProc
 from ocelot.common.math_op import conj_sym
 from ocelot.cpbd.beam import s_to_cur, signal_to_spectrum
-from ocelot.common import conf
 from ocelot.cpbd.elements import Undulator
 from scipy.interpolate import interp1d
 import logging
@@ -263,18 +265,19 @@ class LSC(PhysProc):
     Longitudinal Space Charge (LSC) impedance model.
 
     This class simulates the LSC effect using an impedance-based approach.
-    It supports both Gaussian and uniform (step-profile) transverse beam distributions,
-    and accounts for undulator sections via a position-dependent longitudinal Lorentz factor γ_z.
+    The Gaussian model averages the longitudinal field over the transverse distribution.
+    The uniform disk model uses the on-axis field. In planar undulators, both models
+    scale the drift impedance by 1 + fill_factor * K_max**2 / 2.
 
     Parameters:
     -----------
     step : int
-        Number of lattice elements between applications of the LSC kick (default: 1).
+        Number of Navigator unit steps per nominal LSC kick interval (default: 1).
     step_profile : bool
         If True, uses the uniform transverse beam model (step profile). Default is False (Gaussian).
     smooth_param : float
-        Smoothing parameter for the current profile (KDE bandwidth).
-        Effective resolution is std_tau * smooth_param. Default: 0.1.
+        Gaussian smoothing width for the gridded current profile in units of
+        the rms bunch length. Default: 0.1.
     bounds : list of float
         Fractional bounds [min, max] (in units of σ_τ) to define the central slice of the bunch
         used for calculating the transverse beam size. Default: [-0.4, 0.4].
@@ -301,18 +304,18 @@ class LSC(PhysProc):
 
     def imp_lsc(self, gamma, sigma, w, dz):
         """
-        Calculates LSC impedance for a beam with a round Gaussian profile.
+        Calculate the transversely averaged impedance of a round Gaussian beam.
 
         Parameters
         ----------
         gamma : float
             The relativistic Lorentz factor of the beam.
         sigma : float
-            The transverse RMS size of the beam in meters.
+            The one-plane RMS size of the round beam in meters.
         w : ndarray
             An array of angular frequencies (omega = 2*pi*f) in rad/s.
         dz : float
-            The length of the beamline element in meters.
+            The integration step length in meters.
 
         Returns
         -------
@@ -338,22 +341,24 @@ class LSC(PhysProc):
             k += (-1) ** i * factorial(i) / (x ** (i + 1))
         T[inda] = k
         Z = 1j * Z0 / (4 * pi * speed_of_light*gamma**2) * w * T * dz
-        return Z # --> Omm
+        return Z
 
     def imp_step_lsc(self, gamma, rb, w, dz):
         """
-        Calculates LSC impedance for a beam with a uniform transverse profile.
+        Calculate the on-axis free-space impedance of a uniform round beam
+        using Eq. (4) of Venturini, doi:10.1103/PhysRevSTAB.11.034401.
 
         Parameters
         ----------
         gamma : float
             The relativistic Lorentz factor of the beam.
         rb : float
-            The transverse radius of the beam in meters.
+            The physical disk radius in meters, equal to twice the one-plane
+            RMS size for a uniform disk.
         w : ndarray
             An array of angular frequencies (omega = 2*pi*f) in rad/s.
         dz : float
-            The length of the beamline element in meters.
+            The integration step length in meters.
 
         Returns
         -------
@@ -364,9 +369,9 @@ class LSC(PhysProc):
         indx = np.where(w < 1e-7)[0]
         w[indx] = 1e-7
         x = w*rb/(speed_of_light*gamma)
-        Z = 1j*Z0 * speed_of_light / (4 * w * rb*rb) * dz * (1 - x*k1(x))
+        Z = 1j * Z0 * speed_of_light * dz / (pi * w * rb**2) * (1 - x * k1(x))
         Z[indx] = 0
-        return Z # --> Omm/m
+        return Z
 
     def wake2impedance(self, s, w):
         """
@@ -421,7 +426,7 @@ class LSC(PhysProc):
         s : ndarray
             Longitudinal coordinates array [m].
         bunch : ndarray
-            The normalized longitudinal current profile (dimensionless).
+            Longitudinal current divided by bunch charge and the speed of light [1/m].
         gamma : float
             The relativistic Lorentz factor.
         sigma : float
@@ -437,7 +442,7 @@ class LSC(PhysProc):
         Returns
         -------
         ndarray
-            The wake potential W(s) in Volts.
+            The wake potential per unit bunch charge [V/C].
         """
         ds = s[1] - s[0]
         dt = ds / speed_of_light

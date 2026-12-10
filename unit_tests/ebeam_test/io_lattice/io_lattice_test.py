@@ -1,10 +1,30 @@
 """Test of lattice save function in cpbd/io.py file"""
 
+import numpy as np
+from ocelot.cpbd.beam import Twiss
+from ocelot.cpbd.elements.aperture import Aperture
+from ocelot.cpbd.elements.bend import Bend
+from ocelot.cpbd.elements.cavity import Cavity
+from ocelot.cpbd.elements.drift import Drift
+from ocelot.cpbd.elements.hcor import Hcor
+from ocelot.cpbd.elements.matrix import Matrix
+from ocelot.cpbd.elements.monitor import Monitor
+from ocelot.cpbd.elements.quadrupole import Quadrupole
+from ocelot.cpbd.elements.rbend import RBend
+from ocelot.cpbd.elements.sbend import SBend
+from ocelot.cpbd.elements.sextupole import Sextupole
+from ocelot.cpbd.elements.solenoid import Solenoid
+from ocelot.cpbd.elements.tdcavity import TDCavity
+from ocelot.cpbd.elements.vcor import Vcor
+from ocelot.cpbd.magnetic_lattice import MagneticLattice, merger
+from ocelot.cpbd.optics import lattice_transfer_map, twiss
+from ocelot.cpbd.transformations.second_order import SecondTM
+
+
 import os
 import sys
 import time
 
-from ocelot.cpbd.io import *
 from ocelot.cpbd.latticeIO import LatticeIO
 
 FILE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -122,9 +142,10 @@ def test_lattice_survey(lattice, tws0=None, method=None, parameter=None, update_
 def test_lattice_save_as_py_file(lattice, tws0, method, parameter=None, update_ref_values=False):
     """R maxtrix calculation test"""
 
-    lattice.save_as_py_file(file_name="tmp_lattice.py")
-    import tmp_lattice as tmp
-    new_lat = MagneticLattice(tmp.cell, method=lattice.method)
+    lattice.save_as_py_file(file_name="tmp/tmp_lattice.py")
+    sys.path.append("tmp")
+    import tmp_lattice
+    new_lat = MagneticLattice(tmp_lattice.cell, method=lattice.method)
 
     res = []
     for i, elem in enumerate(lattice.sequence):
@@ -152,9 +173,10 @@ def test_lattice_save_as_py_file_w_coupler(lattice, tws0, method, parameter=None
             elem.vxx_down = -0.004057 - 0.0001369j
             elem.vxy_down = 0.0029243 - 1.2891e-5j
     lattice0.update_transfer_maps()
-    lattice0.save_as_py_file(file_name="tmp_lattice.py")
-    import tmp_lattice as tmp
-    new_lat = MagneticLattice(tmp.cell, method=lattice0.method)
+    lattice0.save_as_py_file(file_name="tmp/tmp_lattice.py")
+    sys.path.append("tmp")
+    import tmp_lattice
+    new_lat = MagneticLattice(tmp_lattice.cell, method=lattice0.method)
 
     res = []
     for i, elem in enumerate(lattice0.sequence):
@@ -207,10 +229,12 @@ def test_lat2input(lattice, tws0, method, parameter, update_ref_values=False):
         assert check_result(['Exception error during the lattice file execution, parameter is ' + str(parameter)])
 
     if parameter:
-        if "tws0" in loc_dict:
+        if "twiss0" in loc_dict:
+            tws0_new = loc_dict['twiss0']
+        elif "tws0" in loc_dict:
             tws0_new = loc_dict['tws0']
         else:
-            assert check_result(['No tws0 in the lattice file, parameter is ' + str(parameter)])
+            assert check_result(['No twiss0 in the lattice file, parameter is ' + str(parameter)])
     else:
         tws0_new = tws0
 
@@ -223,6 +247,43 @@ def test_lat2input(lattice, tws0, method, parameter, update_ref_values=False):
         assert check_result(['No cell variable in the lattice file, parameter is ' + str(parameter)])
     
         
+def test_lat2input_accepts_twiss0(lattice, tws0):
+    """lat2input writes initial Twiss parameters as twiss0."""
+
+    lines = ''.join(LatticeIO.lat2input(lattice, twiss0=tws0))
+
+    assert "twiss0 = Twiss()" in lines
+    assert "tws0 = Twiss()" not in lines
+
+
+def test_lat2input_accepts_legacy_tws0_keyword(lattice, tws0):
+    """lat2input accepts the old tws0 keyword for compatibility."""
+
+    lines = ''.join(LatticeIO.lat2input(lattice, tws0=tws0))
+
+    assert "twiss0 = Twiss()" in lines
+    assert "tws0 = Twiss()" not in lines
+
+
+def test_lat2input_rejects_conflicting_twiss_keywords(lattice, tws0):
+    """lat2input rejects ambiguous initial Twiss arguments."""
+
+    with pytest.raises(ValueError):
+        LatticeIO.lat2input(lattice, tws0=tws0, twiss0=Twiss())
+
+
+def test_save_as_py_file_accepts_legacy_tws0_keyword(lattice, tws0, tmp_path):
+    """save_as_py_file accepts the old tws0 keyword for compatibility."""
+
+    file_name = tmp_path / "lattice.py"
+
+    lattice.save_as_py_file(file_name=str(file_name), tws0=tws0, remove_rep_drifts=False)
+
+    lines = file_name.read_text()
+    assert "twiss0 = Twiss()" in lines
+    assert "tws0 = Twiss()" not in lines
+
+
 def lattice_new_transfer_map_check(lattice, tws0):
 
     r_matrix = lattice_transfer_map(lattice, tws0.E)
@@ -443,9 +504,10 @@ def test_merger_write_read(lattice, tws0, method, parameter=None, update_ref_val
 
     new_lat = merger(lattice, remaining_types=[Hcor, Vcor, Monitor], remaining_elems=[MPBPMF_47_I1, START_96_I1], init_energy=tws0.E)
 
-    new_lat.save_as_py_file(file_name="tmp_merger_lat.py")
-    import tmp_merger_lat as ml
-    new_lat2 = MagneticLattice(ml.cell, method=lattice.method)
+    new_lat.save_as_py_file(file_name="tmp/tmp_merger_lat.py")
+    sys.path.append("tmp")
+    import tmp_merger_lat
+    new_lat2 = MagneticLattice(tmp_merger_lat.cell, method=lattice.method)
     R_new = lattice_transfer_map(new_lat2, energy=tws0.E)
 
 
@@ -465,9 +527,10 @@ def test_matrix_write_read(lattice, tws0, method, parameter=None, update_ref_val
     lat = MagneticLattice((m, m2), method=method)
     R = lattice_transfer_map(lat, energy=tws0.E)
 
-    lat.save_as_py_file(file_name="tmp_mat_lat.py")
-    import tmp_mat_lat as mat
-    lat2 = MagneticLattice(mat.cell, method=lat.method)
+    lat.save_as_py_file(file_name="tmp/tmp_mat_lat.py")
+    sys.path.append("tmp")
+    import tmp_mat_lat
+    lat2 = MagneticLattice(tmp_mat_lat.cell, method=lat.method)
     R2 = lattice_transfer_map(lat2, energy=tws0.E)
 
 
@@ -541,9 +604,10 @@ def test_matrix_b_vector_read_write(lattice, tws0, method, parameter=None, updat
     R = lattice_transfer_map(lat, energy=init_energy)
 
     new_lat = merger(lat, remaining_types=[Drift], remaining_elems=[sol], init_energy=init_energy)
-    new_lat.save_as_py_file(file_name="tmp_b_vec.py")
-    import tmp_b_vec as b_vec
-    lat_read = MagneticLattice(b_vec.cell, method=method)
+    new_lat.save_as_py_file(file_name="tmp/tmp_b_vec.py")
+    sys.path.append("tmp")
+    import tmp_b_vec
+    lat_read = MagneticLattice(tmp_b_vec.cell, method=method)
 
     R_read = lattice_transfer_map(lat_read, energy=init_energy)
     result = check_matrix(R, R_read, tolerance=1.0e-8, tolerance_type='absolute', assert_info=' r_matrix - ')

@@ -1,6 +1,9 @@
 __author__ = 'Sergey Tomin'
 
-from ocelot import *
+from ocelot.cpbd.elements import (
+    Bend, Cavity, Drift, Marker, Matrix, Monitor, Quadrupole, Sextupole,
+    UnknownElement,
+)
 
 def RFcavity(l, volt, lag, harmon):
     rf = Cavity(l = l, volt=volt, id = id)
@@ -212,6 +215,7 @@ def collect_sequence(lines):
 
 
 def lattice_str_from_madx(filename_seq):
+    """Translate a trusted source file to Python text for legacy export workflows."""
     f = open(filename_seq,"r")
     lines = line_transform(f)
     mad_objs = find_objects(lines)
@@ -232,33 +236,35 @@ def save_lattice_str(lines, filename):
     f_new.close()
 
 
-def madx_seq2ocelot_seq(list_elem_pos, tot_length, exclude_elems = []):
+def madx_seq2ocelot_seq(list_elem_pos, tot_length, exclude_elems=()):
     seq = []
     azimuth = 0.
-    for i, term in enumerate(list_elem_pos):
-        if term[1] in exclude_elems:
+    for i, (element, name, centre) in enumerate(list_elem_pos):
+        if name in exclude_elems:
             continue
-        element = term[0]
-        #print element
-        element.id = term[1]
-        pos = term[2]
-        drift = Drift(l = pos - element.l/2. - azimuth, eid = "drift_" + str(i))
-        azimuth = pos + element.l/2.
+        element.id = name
+        drift = Drift(l=centre - element.l / 2 - azimuth, eid=f"drift_{i}")
+        azimuth = centre + element.l / 2
         seq.append(drift)
         seq.append(element)
-        #print elem[0].l, elem[1], elem[2]
-    len_last_drift = tot_length - list_elem_pos[-1][-1] - list_elem_pos[-1][0].l/2.
-    drift = Drift(l = len_last_drift, eid = "drift_last")
-    seq.append(drift)
+    seq.append(Drift(l=tot_length - azimuth, eid="drift_last"))
     return seq
 
 def madx2ocelot(file_seq, exclude_elems):
-    lines = lattice_str_from_madx(filename_seq=file_seq)
-    #print lines
-    file = "\n"
-    exec(file.join(lines))
-    seq = madx_seq2ocelot_seq(lattice, tot_length = ring.l, exclude_elems=exclude_elems)
-    return seq
+    """Read one MAD-X SEQUENCE and return its elements and intervening drifts.
+
+    The reader accepts numeric assignments (including deferred expressions),
+    element definitions and templates, and placements with AT. REFER may be
+    entry, centre (the default), or exit. Names are case-insensitive and the
+    returned IDs are lowercase. Unsupported statements, including macros and
+    file inclusion, raise ValueError.
+    """
+    from ocelot.adaptors._madx_parser import read_sequence
+
+    placements, length = read_sequence(file_seq)
+    if isinstance(exclude_elems, str):
+        exclude_elems = [exclude_elems]
+    return madx_seq2ocelot_seq(placements, length, {name.lower() for name in exclude_elems})
 
 
 if __name__ == "__main__":

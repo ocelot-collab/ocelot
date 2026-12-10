@@ -1,15 +1,13 @@
 __author__ = 'Sergey Tomin'
 
-from ocelot.rad.screen import *
 #from codes.genera.src.python.trajectory.tr_solver import trajectory_body
 from ocelot.lib.genera.src.python.trajectory.lat_trajectory import trace4radiation
 from ocelot.lib.genera.src.python.radiation.emitt_spread import  change_sizes_screen, convolution_all
-from ocelot.cpbd.beam import *
+from ocelot.cpbd.beam import Particle
 from ctypes import CDLL, c_double, c_int, POINTER
-from numpy import array, zeros, abs
+from numpy import array, zeros, abs, sqrt
 from sys import path
-from ocelot.rad.undulator_params import *
-from ocelot.common.globals import *
+from ocelot.common.globals import h_eV_s, m_e_GeV, pi, speed_of_light
 from time import time
 
 """
@@ -26,7 +24,7 @@ else:
 """
 import ocelot
 import os
-from ocelot import *
+from ocelot.cpbd.elements import Undulator
 path_to_ocelot = os.path.dirname(ocelot.__file__)
 
 tail = "/lib/genera/build/genera_libs/radiation.so"
@@ -36,7 +34,7 @@ pathToDll = path_to_ocelot + tail
 try:
     my_rad = CDLL(pathToDll)
 except:
-    exec(open(path_to_ocelot+ "ocelot/lib/genera/src/cpp/compile.py"))
+    import ocelot.lib.genera.src.cpp.compile
     os.chdir(home_dir)
     my_rad = CDLL(pathToDll)
 
@@ -430,7 +428,10 @@ def calculateSR_py(lat, beam, screen, accuracy = 2, runParameters = None):
 
 
 from  scipy.special import kv
-from scipy.integrate import simps
+try:
+    from scipy.integrate import simpson
+except ImportError:
+    from scipy.integrate import simps as simpson
 from numpy import linspace
 
 class Bend_radiation:
@@ -471,6 +472,6 @@ class Bend_radiation:
     def flux_total(self):
         C_fi = 3.9614e19 #ph/(sec * rad * GeV * A)
         mrad = 1e-3 # transform rad to mrad
-        S = lambda w: 9.*sqrt(3)/8./pi*w*simps(kv(5./3.,linspace(w, 20, num=200)))
+        S = lambda w: 9.*sqrt(3)/8./pi*w*simpson(kv(5./3.,linspace(w, 20, num=200)))
         F = lambda eph: mrad*C_fi*self.energy*self.I*eph/self.eph_c*S(eph/self.eph_c)
         return F

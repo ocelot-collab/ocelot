@@ -1,12 +1,16 @@
 
 __author__ = 'Sergey Tomin'
 
+# Explicit re-exports used by existing simulation scripts.
+from ocelot.cpbd.beam import Particle as Particle
+
 from scipy.integrate import simpson
 from numpy.linalg import eig
 
-from ocelot.cpbd.optics import *
-from ocelot.cpbd.beam import *
-from ocelot.cpbd.elements import *
+from copy import deepcopy
+from numpy.linalg import inv
+from ocelot.cpbd.optics import lattice_transfer_map, periodic_twiss
+from ocelot.cpbd.elements import Bend, Multipole, Quadrupole, RBend, SBend, Sextupole
 from ocelot.cpbd.transformations.transformation import TMTypes
 import numpy as np
 
@@ -151,8 +155,7 @@ def compensate_chromaticity(lattice,  ksi_x_comp=0, ksi_y_comp=0,  nsuperperiod=
     '''
     old chromaticity compensation with 2 sextupole families
     '''
-    tws0 = Twiss()
-    tws = twiss(lattice, tws0)
+    tws = periodic_twiss(lattice)
     tws_0 = tws[0]
     ksi_comp = (ksi_x_comp, ksi_y_comp)
     ksi = natural_chromaticity(lattice, tws_0, nsuperperiod)
@@ -183,8 +186,7 @@ def compensate_chromaticity(lattice,  ksi_x_comp=0, ksi_y_comp=0,  nsuperperiod=
 
 
 def DZ(lattice, energy):
-    tws0 = Twiss()
-    tws = twiss(lattice, tws0)
+    tws = periodic_twiss(lattice)
     R = lattice_transfer_map(lattice, energy)
     # print np.array(R[:4, :4])- np.eye(4),R[:4, 5]
 

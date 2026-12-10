@@ -1,5 +1,9 @@
 """Test of the demo file demos/ebeam/csr_ex.py"""
 
+from ocelot.cpbd.navi import Navigator
+from ocelot.cpbd.track import track
+
+
 import os
 import sys
 import copy
@@ -40,7 +44,7 @@ def test_track_undulator_with_diff_chirp(lattice, p_array, parameter, update_ref
     if parameter == 1:
         p_array_track.p()[:] *= -1
 
-    else:
+    elif parameter == 2:
         p_array_track.p()[:] = 0
 
     navi = Navigator(lattice)

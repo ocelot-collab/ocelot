@@ -1,3 +1,4 @@
+import logging
 import numpy as np
 import ocelot.common.globals as glb
 from ocelot.common.math_op import invert_cdf
@@ -5,7 +6,6 @@ from . import particle
 from . import core
 from . import beam
 
-from ocelot.common.ocelog import *
 
 _logger = logging.getLogger(__name__)
 
@@ -85,20 +85,20 @@ def generate_parray(sigma_x=1e-4, sigma_px=2e-5, sigma_y=None, sigma_py=None,
                 f"'tws' must be an instance of Twiss or None, got {type(tws).__name__} instead."
             )
 
+    coupled_draw = False
     if isinstance(tws, core.Twiss) and np.all(np.array([tws.emit_x, tws.emit_y, tws.beta_x, tws.beta_y]) != 0):
         #raise ValueError("Twiss parameters contain zeros. Check emit_{x,y}, and beta_{x,y} values.")
 
         _logger.info("Using Twiss parameters — overriding sigma_{x,px,y,py} values.")
 
-        cov_x_px = tws.emit_x * np.array([[tws.beta_x, -tws.alpha_x],
-                                          [-tws.alpha_x, tws.gamma_x]])
-        hor_dist = np.random.multivariate_normal((0, 0), cov_x_px, nparticles)
-        x, px = hor_dist[:, 0], hor_dist[:, 1]
-
-        cov_y_py = tws.emit_y * np.array([[tws.beta_y, -tws.alpha_y],
-                                          [-tws.alpha_y, tws.gamma_y]])
-        vert_dist = np.random.multivariate_normal((0, 0), cov_y_py, nparticles)
-        y, py = vert_dist[:, 0], vert_dist[:, 1]
+        cov = tws._transverse_covariance()
+        coupled_draw = cov[:2, 2:].any()
+        if coupled_draw:
+            x, px, y, py = np.random.multivariate_normal(np.zeros(4), cov, nparticles).T
+        else:
+            # Preserve the random draw order of uncoupled bunches.
+            x, px = np.random.multivariate_normal((0, 0), cov[:2, :2], nparticles).T
+            y, py = np.random.multivariate_normal((0, 0), cov[2:, 2:], nparticles).T
 
         if getattr(tws, "pp", 0):
             sigma_p = np.sqrt(tws.pp)
@@ -171,6 +171,11 @@ def generate_parray(sigma_x=1e-4, sigma_px=2e-5, sigma_y=None, sigma_py=None,
         dp += chirp * p_array.tau() / sigma_tau
     p_array.rparticles[5][:] = dp[:]
     if isinstance(tws, core.Twiss):
+        if coupled_draw:
+            # The draw already contains the cross moments at this location.
+            # A further phase rotation of either ellipse would change them.
+            tws = core.Twiss(tws)
+            tws.mux = tws.muy = 0.
         p_array.match_to_twiss(tws, bounds=(-5, 5), remove_offsets=True)
 
     return p_array

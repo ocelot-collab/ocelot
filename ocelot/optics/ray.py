@@ -3,7 +3,10 @@ ray optics
 '''
 
 from numpy import pi
-from ocelot.optics.elements import *
+from ocelot.optics.elements import (
+    Aperture, Crystal, Detector, EllipticMirror, Grating, Lense, Mirror, OptDrift, debug, info,
+    warn,
+)
 
 import numpy as np
 
@@ -36,8 +39,8 @@ def find_intersections(ray, geo):
     """
     s = np.inf
     obj = None
-    r_loc = np.array([0,0])
-    no = None
+    hit_local = np.zeros(3)
+    hit_normal = None
     for o in geo():
         debug('checking intersection:', o.id, o.r, o.no)
         nk = np.dot(o.no, ray.k[-1])
@@ -57,10 +60,19 @@ def find_intersections(ray, geo):
                 debug('r_loc unrotated=', r_loc)
                 
                 
-                phi = np.arccos(o.no[2]/ np.linalg.norm(o.no))
-                r_loc[1] = r_loc[1] * cos(phi) + r_loc[2] * sin(phi) 
-                r_loc[2] = r_loc[2] * cos(phi) - r_loc[1] * sin(phi)
-                                
+                normal = np.asarray(o.no) / np.linalg.norm(o.no)
+                if hasattr(o, "z_ax"):
+                    # A mirror carries its longitudinal surface axis through roll and yaw.
+                    along = np.asarray(o.z_ax).ravel()
+                    across = np.cross(normal, along)
+                else:
+                    # Fix the in-plane orientation of a detector by projecting lab x.
+                    axis = np.array([1., 0., 0.]) if abs(normal[0]) < .99 else np.array([0., 1., 0.])
+                    across = axis - (axis @ normal) * normal
+                    across /= np.linalg.norm(across)
+                    along = np.cross(normal, across)
+                r_loc = np.array([r_loc @ across, r_loc @ along, r_loc @ normal])
+
                 debug('r_loc=', r_loc, 'size=',o.size)
                 
                 # correct intersection for curved elements
@@ -110,13 +122,13 @@ def find_intersections(ray, geo):
                     #r_loc[2] = r_loc[2] * sin(phi)
                     debug('r_loc_new=', r_int, r_loc)
      
-                    ang = arctan2(1./az*r_loc[2], 1./ay*(-r_loc[1] + ay))
+                    ang = np.arctan2(1./az*r_loc[2], 1./ay*(-r_loc[1] + ay))
                     
                     #debug(r_loc[2], r_loc[1] - ay)
                     debug('ellipse angle=', ang)                    
-                    debug('local coord:', az*sin(ang), -ay*cos(ang) + ay)
+                    debug('local coord:', az*np.sin(ang), -ay*np.cos(ang) + ay)
                     
-                    no = np.array([0, cos(ang),-ay/az*sin(ang)]) / np.sqrt(ay**2/az**2*sin(ang)**2 + cos(ang)**2 ) 
+                    no = np.array([0, np.cos(ang),-ay/az*np.sin(ang)]) / np.sqrt(ay**2/az**2*np.sin(ang)**2 + np.cos(ang)**2 )
             
                     debug('no=',no)
                     debug(o.no)
@@ -126,12 +138,13 @@ def find_intersections(ray, geo):
                 if (r_loc[0]/o.size[0])**2 + (r_loc[1]/o.size[1])**2 <= 1:
                     s = s_int
                     obj = o
+                    hit_local, hit_normal = r_loc, no
                     debug('fits aperture')
                 else:
                     debug('fits aperture not')
                 
     
-    return s, obj, r_loc, no
+    return s, obj, hit_local, hit_normal
 
 
 def refl_matrix(no):
@@ -253,8 +266,8 @@ def trace(ray, geo):
             
         
             M = np.matrix([[1, 0, 0],
-                           [0, cos(phi), sin(phi)],
-                           [0, -sin(phi), cos(phi)]])
+                           [0, np.cos(phi), np.sin(phi)],
+                           [0, -np.sin(phi), np.cos(phi)]])
 
             k_new = np.asarray(np.dot(M, ray.k[-1]))[0]
             

@@ -1,5 +1,14 @@
 """Test of the demo file demos/ebeam/undulator.py"""
 
+import numpy as np
+from ocelot.cpbd.beam.core import Beam, Twiss
+from ocelot.cpbd.beam.particle import Particle
+from ocelot.cpbd.elements.undulator import Undulator
+from ocelot.cpbd.navi import Navigator
+from ocelot.cpbd.optics import periodic_twiss
+from ocelot.cpbd.track import tracking_step
+
+
 import os
 import sys
 from copy import copy
@@ -59,7 +68,7 @@ def test_twiss(lattice, parameter=None, update_ref_values=False):
     beam.I = 0.1
 
     tw0 = Twiss(beam)
-    tws = twiss(lattice[0], tw0, nPoints=100)
+    tws = periodic_twiss(lattice[0], tw0, nPoints=100)
     
     tws = obj2dict(tws)
     

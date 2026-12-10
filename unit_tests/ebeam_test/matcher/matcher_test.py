@@ -89,6 +89,54 @@ def _simple_cavity_lattice(v=0.02, phi=0.0):
     return lat, start, cav, end
 
 
+def _single_quad_lattice(k1=1.0, length=1.0):
+    start = Marker(eid="START")
+    quad = Quadrupole(l=length, k1=k1, eid="Q")
+    end = Marker(eid="END")
+    lat = SimpleMagneticLattice((start, quad, end))
+    return lat, start, quad, end
+
+
+def _fodo_lattice(k1=1.0, quad_length=1.0, drift_length=1.0):
+    start = Marker(eid="START")
+    quad1 = Quadrupole(l=quad_length, k1=k1, eid="Q1")
+    quad2 = Quadrupole(l=quad_length, k1=-k1, eid="Q2")
+    drift = Drift(l=drift_length, eid="D")
+    end = Marker(eid="END")
+    lat = MagneticLattice((start, *([quad1, drift, quad2, drift] * 10), end))
+    return lat, start, quad1, quad2, drift, end
+
+
+def _phase_advance(R, plane: str, twiss0: Twiss, twiss1: Twiss) -> float:
+    """Returns the phase advance between two Twiss states given the transfer matrix R between them."""
+    match plane:
+        case "x":
+            R = R[:2, :2]
+            beta0 = twiss0.beta_x
+            alpha0 = twiss0.alpha_x
+            beta1 = twiss1.beta_x
+        case "y":
+            R = R[2:4, 2:4]
+            beta0 = twiss0.beta_y
+            alpha0 = twiss0.alpha_y
+            beta1 = twiss1.beta_y
+
+    return np.atan2(
+        R[0, 1] / np.sqrt(beta0 * beta1),
+        R[0, 0] * np.sqrt(beta0 / beta1) - alpha0 * R[0, 1] / np.sqrt(beta0 * beta1),
+    )
+
+
+def _phase_advance_from_lattice(
+    lat: MagneticLattice, start, stop, tw0: Twiss, plane: str
+) -> float:
+    # note: hack to get sublattice, does not include copy of methods/phys_procs
+    lat = MagneticLattice(lat.get_sequence_part(start, stop))
+    tw1 = twiss(lat, tw0)[-1]
+    R = lat.transfer_maps(energy=tw0.E)[1]
+    return _phase_advance(R, plane, tw0, tw1)
+
+
 def test_twiss_target_on_element():
     lat, _start, dvar, end = _simple_drift_lattice(0.7)
     problem = MatchProblem(lat, _twiss_seed())
@@ -98,6 +146,36 @@ def test_twiss_target_on_element():
     result = problem.solve(solver="ls_trf", max_iter=80, tol=1.0e-10)
     assert result.success
     assert np.isclose(dvar.l, 2.2, atol=1.0e-4)
+
+
+def test_match_state_resolves_repeated_element_occurrences_explicitly():
+    start = Marker(eid="START")
+    shared = Drift(l=0.5, eid="D")
+    end = Marker(eid="END")
+    lat = SimpleMagneticLattice((start, shared, shared, end))
+
+    problem = MatchProblem(lat, _twiss_seed())
+    _merit, _targets, _objectives, state = problem.evaluate()
+
+    with pytest.raises(ValueError, match=r"indices \[1, 2\]"):
+        state.twiss_at(shared)
+
+    assert np.isclose(state.twiss_at(shared, occurrence=0).s, 0.5)
+    assert np.isclose(state.twiss_at(shared, occurrence=1).s, 1.0)
+    assert [tw.s for tw in state.twisses_at(shared)] == [0.5, 1.0]
+    assert shared not in state.twiss_by_element
+    assert state.twiss_by_element[end] is state.twiss_at(end)
+
+
+def test_periodic_match_state_converts_unstable_lattice_to_failed_state():
+    lat, _start, _drift, _end = _simple_drift_lattice()
+    problem = MatchProblem(lat, _twiss_seed(), periodic=True)
+
+    merit, _targets, _objectives, state = problem.evaluate()
+
+    assert state.failed
+    assert state.failure_reason == "No periodic Twiss solution"
+    assert merit == pytest.approx(1.0e18)
 
 
 def test_vary_drift_length_with_finite_limits():
@@ -110,6 +188,38 @@ def test_vary_drift_length_with_finite_limits():
     assert result.success
     assert np.isclose(dvar.l, 4.2, atol=1.0e-4)
     assert 2.0 <= result.variables["D1_l"] <= 5.0
+
+
+def test_solve_with_strict_success_requires_all_targets_to_be_met():
+    lat, _start, dvar, end = _simple_drift_lattice(1.0)
+    problem = MatchProblem(lat, _twiss_seed())
+    problem.vary_element(dvar, quantity="l", limits=(0.0, 1.0), name="D1_l")
+    problem.target_twiss(end, "s", value=2.0, weight=1.0e6, tol=0.0)
+
+    result = problem.solve(solver="ls_trf", max_iter=80, tol=1.0e-10)
+
+    assert result.optimize_result.success
+    assert not result.success
+    assert not result.target_reports[0].met
+    assert "END.s" in result.message
+
+
+def test_solve_with_non_strict_success_forwards_optimizer_status():
+    lat, _start, dvar, end = _simple_drift_lattice(1.0)
+    problem = MatchProblem(lat, _twiss_seed())
+    problem.vary_element(dvar, quantity="l", limits=(0.0, 1.0), name="D1_l")
+    problem.target_twiss(end, "s", value=2.0, weight=1.0e6, tol=0.0)
+
+    result = problem.solve(
+        solver="ls_trf",
+        max_iter=80,
+        tol=1.0e-10,
+        strict_success=False,
+    )
+
+    assert result.optimize_result.success
+    assert result.success
+    assert not result.target_reports[0].met
 
 
 def test_vary_bend_angle_with_limits():
@@ -166,7 +276,9 @@ def test_vary_cavity_phase_to_match_end_energy():
     lat, _start, cav, end = _simple_cavity_lattice(v=0.03, phi=20.0)
     problem = MatchProblem(lat, _twiss_seed())
     problem.vary_element(cav, "phi", limits=(0.0, 60.0), name="CAV_phi")
-    problem.target_twiss(end, "E", value=1.0 + 0.03 * np.cos(np.deg2rad(30.0)), weight=1.0e6, tol=0.0)
+    problem.target_twiss(
+        end, "E", value=1.0 + 0.03 * np.cos(np.deg2rad(30.0)), weight=1.0e6, tol=0.0
+    )
 
     result = problem.solve(solver="ls_trf", max_iter=120, tol=1.0e-12)
     assert result.success
@@ -297,8 +409,12 @@ def test_partial_periodic_twiss_can_mix_with_strict_targets():
     assert all(report.met for report in reports)
     assert np.isclose(state.twiss_at(end).alpha_x, 0.0, atol=1.0e-8)
     assert np.isclose(state.twiss_at(end).beta_y, 9.0, atol=1.0e-8)
-    assert np.isclose(state.twiss_at(end).beta_x, state.twiss_at(start).beta_x, atol=1.0e-8)
-    assert np.isclose(state.twiss_at(end).alpha_y, state.twiss_at(start).alpha_y, atol=1.0e-8)
+    assert np.isclose(
+        state.twiss_at(end).beta_x, state.twiss_at(start).beta_x, atol=1.0e-8
+    )
+    assert np.isclose(
+        state.twiss_at(end).alpha_y, state.twiss_at(start).alpha_y, atol=1.0e-8
+    )
 
 
 def test_rmatrix_entry_target():
@@ -352,6 +468,110 @@ def test_rmatrix_block_target():
     assert result.success
     assert np.isclose(dvar.l, 2.4, atol=1.0e-4)
 
+
+def test_phase_advance_target_depends_on_initial_twiss():
+    lat, start, _quad, end = _single_quad_lattice(k1=1.0, length=1.0)
+
+    tw_a = _twiss_seed()
+    tw_b = _twiss_seed()
+    tw_b.beta_x = 3.0
+    tw_b.alpha_x = -2.0
+
+    reports = []
+    tracked_phase_deltas = []
+    for tw0 in (tw_a, tw_b):
+        phase = _phase_advance_from_lattice(lat, start, end, tw0, "x")
+        problem = MatchProblem(lat, tw0)
+        problem.target_phase_advance(
+            start, end, "x", value=phase, weight=1.0, tol=1.0e-12
+        )
+        _merit, target_reports, _objectives, state = problem.evaluate()
+        reports.append(target_reports[0])
+        tracked_phase_deltas.append(state.twiss_at(end).mux - state.twiss_at(start).mux)
+
+    assert all(
+        np.isclose(report.residual_norm, 0.0, atol=1.0e-12) for report in reports
+    )
+    assert not np.isclose(tracked_phase_deltas[0], tracked_phase_deltas[1], atol=1.0e-6)
+
+
+def test_phase_advance_target_can_match_quadrupole_strength():
+    target_k1 = 1.44
+    lat, start, quad, end = _single_quad_lattice(k1=target_k1, length=1.0)
+    target_phase = _phase_advance_from_lattice(lat, start, end, _twiss_seed(), "x")
+
+    quad.k1 = 0.64
+
+    problem = MatchProblem(lat, _twiss_seed())
+    problem.vary_element(quad, "k1", limits=(0.01, 4.0), name="Q.k1")
+    problem.target_phase_advance(
+        start, end, "x", value=target_phase, weight=1.0e6, tol=0.0
+    )
+
+    result = problem.solve(solver="ls_trf", max_iter=120, tol=1.0e-12)
+
+    assert result.success
+    assert np.isclose(quad.k1, target_k1, atol=1.0e-5)
+
+
+def test_phase_advance_target_wraps_phase():
+    lat, start, _quad, end = _single_quad_lattice(k1=1.0, length=1.0)
+    phase = _phase_advance_from_lattice(lat, start, end, _twiss_seed(), "x")
+
+    problem = MatchProblem(lat, _twiss_seed())
+    problem.target_phase_advance(
+        start, end, "x", value=phase + 2.0 * np.pi, tol=1.0e-12
+    )
+
+    merit, reports, _objectives, _state = problem.evaluate()
+
+    assert np.isclose(merit, 0.0, atol=1.0e-20)
+    assert reports[0].met
+
+
+def test_phase_advance_target_phase_edge_cases_and_periodicity():
+    """Ensure matching can handle phase advance values outside [-pi, pi] and acts periodically the same."""
+    
+    def do(delta_phase):
+        lat, start, quad1, quad2, drift, end = _fodo_lattice(
+            k1=1.0, quad_length=1.0, drift_length=1.0
+        )
+        phase = _phase_advance_from_lattice(lat, start, end, _twiss_seed(), "x")
+
+        problem = MatchProblem(lat, _twiss_seed())
+        problem.vary_element(quad1, "k1", limits=(0.01, 100.0), name="Q1.k1")
+        problem.vary_element(quad2, "k1", limits=(-100.0, -0.01), name="Q2.k1")
+        problem.vary_element(drift, "l", limits=(0.1, 100.0), name="D.l")
+        problem.target_phase_advance(start, end, "x", value=phase + delta_phase, tol=1.0e-8)
+        result = problem.solve(tol=1e-12)
+
+        diff = _phase_advance_from_lattice(lat, start, end, _twiss_seed(), "x") - phase
+        assert np.isclose(1 - np.cos(diff - delta_phase), 0.0, atol=1.0e-8)
+        assert result.success and result.target_reports[0].met
+
+    # edge cases
+    do(-np.pi)
+    do(+np.pi)
+    do(-2*np.pi)
+    do(2*np.pi)
+
+    # periodicity
+    do(0.321 - 3 * np.pi)
+    do(0.321 - 2 * np.pi)
+    do(0.321 - 1 * np.pi)
+    do(0.321 + 0 * np.pi)
+    do(0.321 + 1 * np.pi)
+    do(0.321 + 2 * np.pi)
+    do(0.321 + 3 * np.pi)
+
+    # periodicity
+    do(2/3 * np.pi - 3 * np.pi)
+    do(2/3 * np.pi - 2 * np.pi)
+    do(2/3 * np.pi - 1 * np.pi)
+    do(2/3 * np.pi + 0 * np.pi)
+    do(2/3 * np.pi + 1 * np.pi)
+    do(2/3 * np.pi + 2 * np.pi)
+    do(2/3 * np.pi + 3 * np.pi)
 
 def test_power_supply_linked_variable():
     start = Marker(eid="S")
@@ -604,3 +824,52 @@ def test_match_optics_benchmark(t3_module):
         max_slowdown = float(os.environ.get("MATCHER_BENCH_MAX_SLOWDOWN", "1.25"))
         assert bench["case1_sec"] <= baseline["case1_sec"] * max_slowdown
         assert bench["case2_sec"] <= baseline["case2_sec"] * max_slowdown
+
+
+def test_constant_penalty_on_unstable_ring_cannot_satisfy_strict_success():
+    lat, _, drift, _ = _simple_drift_lattice()
+    problem = MatchProblem(lat, _twiss_seed(), periodic=True)
+    problem.vary_element(drift, "l", limits=(0.5, 2.))
+    problem.minimize_function(lambda state: 0.)
+    result = problem.solve()
+    assert result.optimize_result.success
+    assert not result.success
+    assert "No periodic Twiss solution" in result.message
+
+
+def test_vector_objective_keeps_its_dimension_at_an_unstable_trial(monkeypatch):
+    from types import SimpleNamespace
+    from ocelot.cpbd import matcher
+
+    lat, _, qf, _, _, _ = _fodo_lattice(k1=.5)
+    problem = MatchProblem(lat, _twiss_seed(), periodic=True)
+    problem.vary_element(qf, "k1")
+    problem.minimize_function(lambda state: [state.twiss_end.beta_x, state.twiss_end.beta_y])
+
+    def try_unstable_strength(fun, x0, **kwargs):
+        initial = fun(x0)
+        penalty = fun(np.array([30.]))
+        assert initial.shape == penalty.shape == (2,)
+        assert min(penalty) > 1e8
+        return SimpleNamespace(x=x0, fun=initial, success=True, message="", nfev=2)
+
+    monkeypatch.setattr(matcher, "least_squares", try_unstable_strength)
+    assert problem.solve().success
+
+
+def test_least_squares_recovers_when_only_its_first_trial_has_no_periodic_optics():
+    from ocelot.cpbd.elements import Matrix
+
+    # At k1=0 the horizontal cell is a drift. The first positive focusing
+    # trial has a periodic solution, so the two-component objective becomes available.
+    q = Quadrupole(l=.1, k1=0.)
+    turn = Matrix()
+    turn.r = np.eye(6)
+    turn.r[2:4, 2:4] = [[0., 1.], [-1., 0.]]
+    problem = MatchProblem(MagneticLattice([q, Drift(l=1.), turn]), Twiss(E=1.), periodic=True)
+    problem.vary_element(q, "k1")
+    problem.minimize_function(lambda state: [state.twiss_end.beta_x - 3., state.twiss_end.beta_y - 1.])
+    result = problem.solve()
+    assert result.success and q.k1 > 0.
+    assert result.optimize_result.fun.shape == (1,)
+    assert result.optimize_result.fun[0]**2 == pytest.approx(problem.evaluate()[0])

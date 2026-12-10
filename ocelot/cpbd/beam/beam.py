@@ -2,6 +2,7 @@
 definition of particles, beams and trajectories
 """
 import os
+import logging
 from copy import deepcopy
 import pandas as pd
 import numpy as np
@@ -9,7 +10,6 @@ from typing import Iterable
 
 import ocelot.common.globals as glb
 from ocelot.common.math_op import find_nearest_idx, invert_cdf
-from ocelot.common.ocelog import *
 from . import analysis
 from . import particle
 from . import core
@@ -73,11 +73,27 @@ class BeamFormFactor:
         self.frequency = self.frequency[:idx]
 
 
-def recalculate_ref_particle(p_array):
-    pref = np.sqrt(p_array.E ** 2 / glb.m_e_GeV ** 2 - 1) * glb.m_e_GeV
+def recalculate_ref_particle(p_array: particle.ParticleArray) -> particle.ParticleArray:
+    """Use the first particle as the energy and longitudinal reference in place.
+
+    Preserve particle energies and physical momenta by rescaling all normalized
+    momentum coordinates to the new reference momentum. The first particle's
+    energy deviation and ``tau`` become zero. Return the updated ParticleArray.
+    """
+    if p_array.n == 0:
+        raise ValueError("The reference particle must belong to a nonempty beam.")
+    if not np.isfinite(p_array.E) or p_array.E <= glb.m_e_GeV:
+        raise ValueError("The old reference energy must exceed the electron rest energy.")
+    pref = p_array.p0c
     Enew = p_array.p()[0] * pref + p_array.E
+    if not np.isfinite(Enew) or Enew <= glb.m_e_GeV:
+        raise ValueError("The new reference energy must exceed the electron rest energy.")
+    pref_new = np.sqrt(Enew**2 - glb.m_e_GeV**2)
     s_new = p_array.s - p_array.tau()[0]
     p_array.rparticles[5, :] -= p_array.p()[0]
+    momentum_scale = pref / pref_new
+    for index in (1, 3, 5):
+        p_array.rparticles[index, :] *= momentum_scale
     p_array.rparticles[4, :] -= p_array.tau()[0]
     p_array.E = Enew
     p_array.s = s_new
@@ -304,6 +320,10 @@ def optics_from_moments(mean, cov_matrix, energy=None):
         r.Dyp,
         sigp2
     )
+    # Match the dispersion subtraction applied to the two diagonal blocks.
+    cross = cov_matrix[:2, 2:4] - sigp2 * np.outer([r.Dx, r.Dxp], [r.Dy, r.Dyp])
+    r.xy, r.xpy, r.ypx, r.pxpy = cross.flat
+    r._update_plane_moments()
 
     if energy is not None:
         r.E = energy

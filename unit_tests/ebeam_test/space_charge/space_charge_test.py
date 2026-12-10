@@ -1,5 +1,11 @@
 """Test of the demo file demos/ebeam/space_charge.py"""
 
+from ocelot.cpbd.beam.analysis import get_current
+from ocelot.cpbd.navi import Navigator
+from ocelot.cpbd.sc import LSC, SpaceCharge
+from ocelot.cpbd.track import track
+
+
 import os
 import sys
 import copy
@@ -61,7 +67,10 @@ def test_track_with_sp(lattice, p_array, parameter=None, update_ref_values=False
 
     tws_track_p_array_ref = json_read(REF_RES_DIR + sys._getframe().f_code.co_name + '.json')
     
-    result1 = check_dict(tws_track, tws_track_p_array_ref['tws_track'], 1e-6, assert_info=' tws_track - ')
+    # The mean py crosses zero; FFT/reduction roundoff can exceed a purely
+    # relative tolerance there while remaining below 1e-15 in absolute terms.
+    result1 = check_dict(tws_track, tws_track_p_array_ref['tws_track'], 1e-6,
+                         assert_info=' tws_track - ', absolute_tolerance=1e-15)
     result2 = check_dict(p, tws_track_p_array_ref['p_array'], tolerance=1e-12, tolerance_type='absolute', assert_info=' p_array - ')
     assert check_result(result1+result2)
 

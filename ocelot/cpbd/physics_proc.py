@@ -1,8 +1,8 @@
+import logging
 from ocelot.cpbd.io import save_particle_array
-from ocelot.common.globals import h_eV_s, m_e_eV, m_e_GeV, ro_e, speed_of_light, q_e
+from ocelot.common.globals import lambda_C_r, m_e_GeV, ro_e, speed_of_light, q_e
 from ocelot.cpbd.beam import Twiss, global_slice_analysis, s_to_cur, get_envelope
 from ocelot.utils.acc_utils import slice_bunching
-from ocelot.common.ocelog import *
 from ocelot.cpbd.beam import ParticleArray
 
 import numpy as np
@@ -39,7 +39,7 @@ class PhysProc:
         self.z0 = None
 
     def check_step(self):
-        if not isinstance(self.step, (int, float)) and float(self.step).is_integer():
+        if not (isinstance(self.step, (int, float, np.integer)) and float(self.step).is_integer()):
             raise ValueError(f'step must be an integer number, instead {self.step}')
 
     def prepare(self, lat):
@@ -72,15 +72,15 @@ class PhysProc:
 
 class EmptyProc(PhysProc):
     def __init__(self, step=1):
-        PhysProc.__init__(self, step)
+        super().__init__(step=step)
         self.energy = None
         self.pict_debug = True
         self.traj_step = 0.0002
 
 
 class SaveBeam(PhysProc):
-    def __init__(self, filename):
-        PhysProc.__init__(self)
+    def __init__(self, filename, step=1):
+        super().__init__(step=step)
         self.energy = None
         self.filename = filename
 
@@ -92,8 +92,8 @@ class SaveBeam(PhysProc):
 class CopyBeam(PhysProc):
     """Physics process that copies the ParticleArray instance when applied.  Makes
     most sense to be attached to zero-length elements (e.g. Marker instances)."""
-    def __init__(self, name: str = ""):
-        super().__init__()
+    def __init__(self, name: str = "", step=1):
+        super().__init__(step=step)
         self.name = name
         self.parray = None
 
@@ -125,7 +125,7 @@ class SmoothBeam(PhysProc):
     """
 
     def __init__(self, mslice=1000):
-        PhysProc.__init__(self)
+        super().__init__()
         self.mslice = mslice
 
     def apply(self, p_array, dz):
@@ -169,7 +169,7 @@ class LaserModulator(PhysProc):
     def __init__(self, **kwargs):
         # Extract 'step' if provided, otherwise default to 1
         step = kwargs.pop('step', 1)
-        super().__init__(step)
+        super().__init__(step=step)
 
         # Pull out known parameters with defaults
         self.dE           = kwargs.pop('dE',           12500e-9)  # GeV
@@ -258,7 +258,7 @@ class LaserModulator(PhysProc):
 
 class LaserHeater(LaserModulator):
     def __init__(self, step=1):
-        LaserModulator.__init__(self, step)
+        super().__init__(step=step)
         _logger.info("LaserHeater physics process is obsolete. Use 'LaserModulator' instead.")
 
 
@@ -280,7 +280,7 @@ class PhaseSpaceAperture(PhysProc):
     """
 
     def __init__(self, step=1, **kwargs):
-        PhysProc.__init__(self, step)
+        super().__init__(step=step)
         self.longitudinal = kwargs.get("longitudinal", True)
         self.vertical = kwargs.get("vertical", False)
         self.horizontal = kwargs.get("horizontal", False)
@@ -336,7 +336,7 @@ class RectAperture(PhysProc):
     """
 
     def __init__(self, xmin=-np.inf, xmax=np.inf, ymin=-np.inf, ymax=np.inf, step=1):
-        PhysProc.__init__(self, step)
+        super().__init__(step=step)
         self.xmin = xmin  # in m
         self.xmax = xmax  # in m
 
@@ -368,7 +368,7 @@ class EllipticalAperture(PhysProc):
     """
 
     def __init__(self, xmax=np.inf, ymax=None, dx=0.0, dy=0.0, step=1):
-        PhysProc.__init__(self, step)
+        super().__init__(step=step)
         self.xmax = xmax
         self.ymax = (ymax if not ymax is None else xmax)
         self.dx = dx
@@ -396,7 +396,7 @@ class BeamTransform(PhysProc):
         :param bounds: [-5, 5] in tau-sigmas. Twiss parameters will be calculated for that part of the beam
         :param slice: None, if "Imax" or "Emax" beam matched to that slice and 'bound' param is ignored
         """
-        PhysProc.__init__(self)
+        super().__init__()
         self.tws = tws      # Twiss
         self.x_opt = x_opt  # [alpha, beta, mu (phase advance)] - obsolete
         self.y_opt = y_opt  # [alpha, beta, mu (phase advance)] - obsolete
@@ -437,7 +437,7 @@ class SlottedFoil(PhysProc):
     :param ymax: np.inf upper position of the foil slot [m]
     """
     def __init__(self, dx, X0, xmin=-np.inf, xmax=np.inf, ymin=-np.inf, ymax=np.inf, step=1):
-        PhysProc.__init__(self, step)
+        super().__init__(step=step)
         self.xmin = xmin  # in m
         self.xmax = xmax  # in m
 
@@ -487,86 +487,141 @@ class SlottedFoil(PhysProc):
 
 
 class SpontanRadEffects(PhysProc):
+    """Spontaneous radiation loss and energy diffusion of ultrarelativistic electrons.
+
+    For an undulator, supply the peak deflection parameter and period. For
+    a dipole, supply the bend radius. Both radiation effects are on by default.
+    Each kick uses the particle's entrance energy and preserves its direction.
+
+    Parameters
+    ----------
+    K : float, default 0
+        Dimensionless peak deflection parameter. For a circular helical
+        undulator use the peak of either transverse component. Either sign
+        gives the same radiation. Zero switches off undulator radiation.
+    lperiod : float, default 0
+        Undulator period in metres. Supply a positive value for nonzero K.
+    type : {"planar", "helical", "dipole"}, default "planar"
+        Magnetic geometry used to calculate radiation.
+    energy_loss : bool, default True
+        Subtract the mean radiated energy from each particle.
+    quant_diff : bool, default True
+        Add an independent, zero-mean Gaussian energy kick to each particle
+        to model energy spread from fluctuations in photon emission.
+        Set to False to track deterministic loss alone.
+    filling_coeff : float, default 1.0
+        Magnetic fraction of the tracked length, from 0 to 1. Use 1 inside
+        a magnet. For a process spanning a 5 m magnet and 1 m of drift,
+        use 5/6 to distribute the radiation over the whole interval.
+    radius : float, default np.inf
+        Dipole bend radius in metres at the reference momentum. For a bend
+        with nonzero angle, use ``bend.l / bend.angle``. Either sign gives
+        the same radiation. Infinite radius represents zero field. Dipole
+        mode ignores K and lperiod, so both may stay at zero.
+    step : int, default 1
+        Number of Navigator unit steps between radiation kicks.
     """
-    Effects of the spontaneous radiation:
-    energy loss and quantum diffusion
-    """
 
-    def __init__(self, K=0.0, lperiod=0.0, type="planar", **kwargs):
-        """
-        Initialize spontaneous radiation effects.
-
-        :param K: Undulator deflection parameter
-        :param lperiod: Undulator period in meters
-        :param type: "planar"/"helical" undulator or "dipole"
-        :param kwargs: Additional keyword arguments for customization
-        """
-        super().__init__(**kwargs)  # Pass any extra arguments to the parent class
-
-        # Explicitly defined parameters
+    def __init__(self, K=0.0, lperiod=0.0, type="planar", *, energy_loss=True,
+                 quant_diff=True, filling_coeff=1.0, radius=np.inf, step=1):
+        super().__init__(step=step)
         self.K = K
         self.lperiod = lperiod
         self.type = type
-
-        # Optional parameters with default values, can be overridden by kwargs
-        self.energy_loss = kwargs.get("energy_loss", True)
-        self.quant_diff = kwargs.get("quant_diff", True)
-        self.filling_coeff = kwargs.get("filling_coeff", 1.0)
-        self.radius = kwargs.get("radius", np.inf)
+        self.energy_loss = energy_loss
+        self.quant_diff = quant_diff
+        self.filling_coeff = filling_coeff
+        self.radius = radius
 
     def apply(self, p_array, dz):
         _logger.debug("SpontanRadEffects: apply")
-        mean_p = np.mean(p_array.p())
-        energy = p_array.E * (1 + mean_p)
-        gamma = energy / m_e_GeV
+        if not np.isfinite(dz) or dz < 0:
+            raise ValueError("Radiation step length must be finite and nonnegative.")
+        filling = np.asarray(self.filling_coeff)
+        if not np.all((0 <= filling) & (filling <= 1)):
+            raise ValueError("Magnetic filling fraction must be between zero and one.")
+        length = dz * filling
+        if np.all(length == 0) or p_array.n == 0 or not (self.energy_loss or self.quant_diff):
+            return
 
         if self.type == "dipole":
-            self.K = 100.0  # awake the asymptotic for K>>1
-            self.lperiod = 2.0 * np.pi * np.abs(self.radius) / gamma * self.K
+            radius = np.abs(self.radius)
+            if np.any(np.isnan(radius) | (radius == 0)):
+                raise ValueError("Dipole radius must be nonzero.")
+            if np.all(np.isinf(radius)):
+                return
+        elif self.type in ("planar", "helical") and np.all(np.equal(self.K, 0)):
+            return
+
+        if not np.isfinite(p_array.E) or p_array.E <= m_e_GeV:
+            raise ValueError("Radiation requires a reference energy above the electron rest energy.")
+        p0c = p_array.p0c
+        energy = p_array.energies
+        if not np.all(np.isfinite(energy) & (energy > m_e_GeV)):
+            raise ValueError("Radiation requires particle energies above the electron rest energy.")
+        momentum = np.sqrt(energy**2 - m_e_GeV**2)
+        delta_energy = 0.
+        if self.type == "dipole":
+            # Fixed transverse field. Yampolsky & Carlsten, Eqs. (17)-(20).
+            curvature = (p0c / momentum) / radius
+            gamma = energy / m_e_GeV
+            if self.energy_loss:
+                delta_energy = -(2 / 3) * m_e_GeV * ro_e * gamma**4 * curvature**2 * length
+            if self.quant_diff:
+                variance_gamma = (55 / (24 * np.sqrt(3)) * ro_e * lambda_C_r
+                                  * gamma**7 * curvature**3 * length)
+                sigma_energy = m_e_GeV * np.sqrt(variance_gamma)
+        else:
+            if self.energy_loss:
+                delta_energy = -self.energy_loss_und(energy, length)
+            if self.quant_diff:
+                sigma_energy = energy * self.sigma_gamma_quant(energy, length, self.K, self.lperiod, self.type)
 
         if self.quant_diff:
-            sigma_Eq = self.sigma_gamma_quant(energy, dz, self.K, self.lperiod, self.type)
-            p_array.p()[:] += sigma_Eq * np.random.randn(p_array.n) * self.filling_coeff
+            delta_energy += sigma_energy * np.random.randn(p_array.n)
 
-        if self.energy_loss:
-            dE = self.energy_loss_und(energy, dz)
-            p_array.p()[:] -= dE / energy * self.filling_coeff
+        energy_after = energy + delta_energy
+        if not np.all(np.isfinite(energy_after) & (energy_after > m_e_GeV)):
+            raise ValueError("Radiation kick leaves a particle with invalid energy. Reduce the step length.")
+        momentum_ratio = np.sqrt(energy_after**2 - m_e_GeV**2) / momentum
+        p_array.px()[:] *= momentum_ratio
+        p_array.py()[:] *= momentum_ratio
+        p_array.p()[:] += delta_energy / p0c
 
     def energy_loss_und(self, energy, dz):
-        k = 4. * np.pi * np.pi / 3. * ro_e / m_e_GeV
-        U = k * energy ** 2 * self.K ** 2 * dz / self.lperiod ** 2
-        return U
+        """Mean energy radiated in GeV over magnetic length `dz` in metres."""
+        k_u = self._undulator_wavenumber(self.K, self.lperiod, self.type)
+        mean_k_squared = np.square(self.K) * (1.0 if self.type == "helical" else 0.5)
+        return (2 / 3) * ro_e / m_e_GeV * energy**2 * k_u**2 * mean_k_squared * dz
 
     @staticmethod
     def sigma_gamma_quant(energy, dz, K, lperiod, type="planar"):
-        """
-        rate of energy diffusion
-
-        :param energy: electron beam energy [GeV]
-        :param dz: length of the undulator [m]
-        :param Kx: undulator parameter
-        :param lperiod: undulator period [m]
-        :param type: str, undulator type "planar" or "helical"
-        :return: sigma_gamma/gamma
-        """
-        gamma = energy / m_e_GeV
-        k = 2 * np.pi / lperiod
-
-        lambda_compt = h_eV_s / m_e_eV * speed_of_light  # m
-        lambda_compt_r = lambda_compt / 2. / np.pi
+        """Induced rms sigma_E/E for energy [GeV] and undulator magnetic length dz [m]."""
+        k_u = SpontanRadEffects._undulator_wavenumber(K, lperiod, type)
+        K = np.abs(K)
+        # Saldin, Schneidmiller & Yurkov, NIM A 381 (1996), 545-547 (peak K).
         if type == "helical":
-            f = lambda K: 1.42 * K + 1. / (1 + 1.5 * K + 0.95 * K * K)
+            fit = 1.42 * K + 1 / (1 + 1.50 * K + 0.95 * K**2)
+            coefficient = 14 / 15
         else:
-            f = lambda K: 0.6 * K + 1. / (2 + 2.66 * K + 0.8 * K ** 2)
+            fit = 1.20 * K + 1 / (1 + 1.33 * K + 0.40 * K**2)
+            coefficient = 7 / 15
+        return (energy / m_e_GeV) * np.sqrt(coefficient * lambda_C_r * ro_e * k_u**3 * K**2 * fit * dz)
 
-        delta_Eq2 = 14 / 15. * lambda_compt_r * ro_e * gamma ** 4 * k ** 3 * K ** 2 * f(K) * dz
-        sigma_Eq = np.sqrt(delta_Eq2 / (gamma * gamma))
-        return sigma_Eq
+    @staticmethod
+    def _undulator_wavenumber(K, lperiod, type):
+        if type not in ("planar", "helical"):
+            raise ValueError(f"Unknown undulator type {type!r}. Expected 'planar' or 'helical'.")
+        if np.all(np.equal(K, 0)):
+            return np.zeros_like(lperiod, dtype=float)
+        if not np.all(np.isfinite(K)) or not np.all(np.isfinite(lperiod) & (lperiod > 0)):
+            raise ValueError("An active undulator requires finite K and a positive finite period.")
+        return 2 * np.pi / lperiod
 
 
 class BeamAnalysis(PhysProc):
     def __init__(self, filename):
-        PhysProc.__init__(self)
+        super().__init__()
         self.filename = filename
         self.lambda_mod = 1e-6
         self.nlambdas = 4  # +- nlambda for analysis
@@ -626,7 +681,7 @@ class Chicane(PhysProc):
     """
 
     def __init__(self, r56, t566=0.):
-        PhysProc.__init__(self)
+        super().__init__()
         self.r56 = r56
         self.t566 = t566
 
@@ -638,61 +693,84 @@ class Chicane(PhysProc):
 
 
 class LatticeEnergyProfile(PhysProc):
-    """
-    The PhysProcess shifts the canonical momentum according to new reference energy Eref
+    """Express the same particles relative to the section design energy Eref [GeV].
+
+    Preserve each particle's total energy and physical momenta. Apply at the
+    entrance to a magnetic section whose strengths use this design rigidity.
     """
     def __init__(self, Eref):
-        PhysProc.__init__(self)
+        super().__init__()
         self.Eref = Eref
 
     def apply(self, p_array, dz=0):
-        Eref_old = p_array.E
-        p0c_old = np.sqrt(Eref_old ** 2 - m_e_GeV ** 2)
-        p0c_new = np.sqrt(self.Eref ** 2 - m_e_GeV ** 2)
-        p_old = p_array.p()[:]
-        p_new = (p_old * p0c_old + Eref_old - self.Eref) / p0c_new
-        p_array.E = self.Eref
-        p_array.p()[:] = p_new[:]
+        energy_shift = p_array.E - self.Eref
+        p_array.rescale2energy(self.Eref)
+        p_array.p()[:] += energy_shift / p_array.p0c
 
 
 class IBS(PhysProc):
     """
-    Intrabeam Scattering (IBS) Physics Process.
+    Longitudinal intrabeam-scattering heating for a round electron beam in a linac.
 
-    This class models the intrabeam scattering process in particle beams. Two methods are implemented based on different formulations:
+    ``method="Huang"`` uses the longitudinally cold limit of Z. Huang,
+    *Intrabeam Scattering in an X-ray FEL Driver*, LCLS-TN-02-8 (2002),
+    Eqs. (5)-(9): https://www-ssrl.slac.stanford.edu/lcls/technotes/LCLS-TN-02-8.pdf.
+    ``method="Nagaitsev"`` uses the round-beam rate with the approximate
+    G function in S. Nagaitsev, PRSTAB 8, 064403 (2005), Eqs. (45)-(49):
+    https://doi.org/10.1103/PhysRevSTAB.8.064403. The fit has approximately
+    20% accuracy; this is not the general elliptic-integral IBS model.
 
-    1. **Huang Method:** Based on Z. Huang's work: *Intrabeam Scattering in an X-ray FEL Driver* (LCLS-TN-02-8, 2002).
-       URL: https://www-ssrl.slac.stanford.edu/lcls/technotes/LCLS-TN-02-8.pdf
-    2. **Nagaitsev Method:** Based on S. Nagaitsev's work: *Intrabeam scattering formulas for fast numerical evaluation*
-       (PRAB 8, 064403, 2005). URL: https://journals.aps.org/prab/abstract/10.1103/PhysRevSTAB.8.064403
+    The Nagaitsev longitudinal variance rate is multiplied by two because
+    there are no synchrotron oscillations in a linac (Xiao and Borland,
+    PAC09, TH5PFP038, Eq. (4):
+    https://accelconf.web.cern.ch/pac2009/papers/th5pfp038.pdf).
+    This doubles the kick variance, not its standard deviation.
 
-    The methods can be selected using `self.method`, which accepts "Huang" or "Nagaitsev".
+    Parameters
+    ----------
+    step : int
+        Number of Navigator unit steps between applications (default: 1).
+    method : str
+        "Huang" (default) or "Nagaitsev".
+    Clog : float
+        Fixed Coulomb logarithm, used only when ``update_Clog=False``.
+        Default: 8, approximating Huang's cutoff for the Gaussian core.
+    update_Clog : bool
+        Default: True. Recalculate the uncut, high-energy Coulomb-log
+        estimate each step instead of using ``Clog``. ``Clog_used`` records
+        the effective value from the last nonzero-charge, positive-length step.
+    bounds : sequence of float or None
+        Analysis window in units of the whole-bunch rms length, relative
+        to ``slice``. Default: [-0.5, 0.5]; None selects the whole bunch.
+    slice : str or None
+        "Imax" (default) centers the window on the current maximum;
+        otherwise it is centered on the mean longitudinal position.
 
-    Key assumptions and features:
-    - A **round beam approximation** is used, where `sigma_xy = (sigma_x + sigma_y) / 2`.
-    - Beam parameters are calculated within a slice of width ±0.5 `sigma_tau` relative to the slice with maximum current
-      (`self.slice = "Imax"` by default).
-    - The Coulomb logarithm (`self.Clog`) is a configurable parameter, defaulting to 8 (based on Z. Huang's work).
-    - A factor of 2 is applied to the Nagaitsev formula to align high-energy results with the Huang formula.
+    Notes
+    -----
+    ``sigma_dgamma0`` measures energy spread after subtracting a fitted
+    linear chirp within the analysis window, without modifying the particles.
+    Curvature and variation between slices require a narrower window.
+    Transverse sizes and normalized emittances are averaged between planes.
+    One kick strength is applied to the entire bunch using its total charge
+    and rms length: ``sigma_z`` stores std(tau), with tau = c*delta_t; the
+    physical bunch length in the rate is beta*sigma_z. Local density
+    variation, transverse IBS, and dispersion
+    effects are not modelled. Equal macro-particle weights and approximately
+    Gaussian, transversely round distributions are assumed.
 
-    Attributes:
-    - `method` (str): Selected method for IBS calculation ("Huang" or "Nagaitsev").
-    - `Clog` (float): Coulomb logarithm (default: 8) is used constant if update_Clog = False
-    - `update_Clog` (bool): recalculate Clog on each step using Huang's formula without cut off.
-    - `bounds` (list): Range of bounds for slice analysis in units of `sigma_tau` (default: `[-0.5, 0.5]`).
-    - `slice` (str): Reference slice ("Imax" for maximum current by default).
-
-    Methods:
-    - `get_beam_params(p_array)`: Computes beam parameters such as `sigma_xy`, `sigma_z`, and normalized emittance.
-    - `apply(p_array, dz)`: Applies the IBS process to a particle array over a specified distance.
-
-    Raises:
-    - `ValueError`: If an invalid method is specified.
+    Nagaitsev heating requires a longitudinal/transverse rest-frame
+    temperature ratio xi <= 1. A larger ratio raises ValueError before any
+    kick: longitudinal cooling and the accompanying transverse heating
+    require a coupled model. Huang requires xi << 1. Both methods use the
+    finite-beta conversion of Nagaitsev's rate to Ocelot's energy coordinate;
+    Huang is recovered as the cold limit and agrees with its reference at
+    beta approximately 1. This does not extend the Coulomb-log estimate's
+    validity to nonrelativistic beams.
     """
 
     def __init__(self, step=1, **kwargs):
-        PhysProc.__init__(self)
-        self.step = step  # in unit step
+        super().__init__(step=step)
         self.method = kwargs.get("method", "Huang")
         self.Clog = kwargs.get("Clog", 8)
         self.update_Clog = kwargs.get("update_Clog", True)
@@ -703,31 +781,69 @@ class IBS(PhysProc):
         self.sigma_xy = None
         self.sigma_z = None
         self.sigma_dgamma0 = None
+        self.Clog_used = None
 
-    def get_beam_params(self, p_array):
+    def get_beam_params(self, p_array: ParticleArray) -> None:
         """
-        Compute beam parameters such as sigma_xy, sigma_z, and normalized emittance.
+        Compute transverse moments and the energy spread after removing linear chirp.
 
         :param p_array: ParticleArray
             Input particle array containing particle properties.
         """
-        tws = get_envelope(p_array, bounds=self.bounds, slice=self.slice)
+        if not np.isfinite(p_array.E) or p_array.E <= m_e_GeV:
+            raise ValueError("IBS requires a finite reference energy above the electron rest energy.")
+        if p_array.n < 3 or not np.all(np.isfinite(p_array.rparticles)):
+            raise ValueError("IBS requires at least three particles with finite coordinates.")
         self.sigma_z = np.std(p_array.tau())
+        if self.sigma_z <= 0 or not np.isfinite(self.sigma_z):
+            raise ValueError("IBS requires a positive, finite rms bunch length.")
+
+        # Select once so the transverse moments and chirp fit use the same particles.
+        selected = p_array
+        if self.bounds is not None:
+            bounds = np.asarray(self.bounds, dtype=float)
+            if bounds.shape != (2,) or not np.all(np.isfinite(bounds)) or bounds[0] >= bounds[1]:
+                raise ValueError("IBS bounds must contain two finite, increasing values.")
+            if self.slice == "Imax":
+                current = s_to_cur(p_array.tau(), 0.01 * self.sigma_z,
+                                   np.sum(p_array.q_array), speed_of_light)
+                center = current[np.argmax(current[:, 1]), 0]
+            else:
+                center = np.mean(p_array.tau())
+            mask = ((center + self.sigma_z * bounds[0] <= p_array.tau()) &
+                    (p_array.tau() <= center + self.sigma_z * bounds[1]))
+            selected = ParticleArray()
+            selected.E = p_array.E
+            selected.rparticles = p_array.rparticles[:, mask]
+            selected.q_array = p_array.q_array[mask]
+        if selected.n < 3:
+            raise ValueError("IBS analysis window must contain at least three particles.")
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            tws = get_envelope(selected)
+        if not np.all(np.isfinite([tws.emit_xn, tws.emit_yn])) or min(tws.emit_xn, tws.emit_yn) <= 0:
+            raise ValueError("IBS requires positive, finite emittances in both transverse planes.")
         self.sigma_xy = (np.sqrt(tws.xx) + np.sqrt(tws.yy)) / 2.
         self.emit_n = (tws.emit_xn + tws.emit_yn) / 2.
-        pc = np.sqrt(p_array.E ** 2 - m_e_GeV ** 2)
-        self.sigma_dgamma0 = np.sqrt(tws.pp)*pc / m_e_GeV
 
-    def estimate_Clog(self):
+        tau = selected.tau() - np.mean(selected.tau())
+        residual = selected.p() - np.mean(selected.p())
+        tau_variance = np.mean(tau * tau)
+        if tau_variance > 0:
+            residual = residual - np.mean(tau * residual) / tau_variance * tau
+        pc = np.sqrt(p_array.E ** 2 - m_e_GeV ** 2)
+        self.sigma_dgamma0 = np.std(residual) * pc / m_e_GeV
+
+    def estimate_Clog(self) -> float:
         """
-        Used formula from Hunag's paper without cut offs
+        Huang's high-energy estimate without the Gaussian-core cutoff.
 
         :return: float - Coulomb logarithm
         """
         Clog = np.log(self.emit_n * self.emit_n / (ro_e * self.sigma_xy))
         return Clog
 
-    def apply(self, p_array, dz):
+    def apply(self, p_array: ParticleArray, dz: float) -> None:
         """
         Apply the IBS process to a particle array over a given path length.
 
@@ -737,10 +853,20 @@ class IBS(PhysProc):
             The path length over which the IBS process is applied.
 
         Raises:
-        - ValueError: If an invalid method is specified.
+        - ValueError: For invalid inputs or unsupported Nagaitsev cooling.
         """
-        # Number of particles
+        if self.method not in ("Huang", "Nagaitsev"):
+            raise ValueError(f"Invalid method '{self.method}'. Choose 'Huang' or 'Nagaitsev'.")
+        if not np.isfinite(dz) or dz < 0:
+            raise ValueError("IBS path length must be finite and nonnegative.")
+        if dz == 0:
+            return
+
         Nb = np.sum(p_array.q_array) / q_e
+        if not np.isfinite(Nb) or Nb < 0:
+            raise ValueError("IBS requires a finite, nonnegative bunch charge.")
+        if Nb == 0:
+            return
 
         # Update beam parameters
         self.get_beam_params(p_array)
@@ -750,6 +876,11 @@ class IBS(PhysProc):
             Clog = self.estimate_Clog()
         else:
             Clog = self.Clog
+        if not np.isfinite(Clog) or Clog < 0:
+            raise ValueError("IBS Coulomb logarithm must be finite and nonnegative.")
+        self.Clog_used = Clog
+        if Clog == 0:
+            return
 
         # Particle energy and momentum
         gamma = p_array.E / m_e_GeV
@@ -760,17 +891,30 @@ class IBS(PhysProc):
 
         pc = np.sqrt(p_array.E**2 - m_e_GeV**2)
 
-        # Calculate sigma_gamma based on the selected method
-        if self.method == "Huang":
-            sigma_gamma = np.sqrt(Clog * ro_e**2 * Nb / (beta**3 * self.sigma_xy * self.emit_n * self.sigma_z) * dz / 4)
+        # Nagaitsev Eq. (46) uses delta = dP/P0, whereas Ocelot uses dE/(P0*c).
+        # dgamma = beta**2 * gamma * delta; emit_n = beta*gamma*sigma_xy*theta.
+        # Convert dt to ds/(beta*c) and double the ring variance rate for a linac.
+        # The cold-limit rate has a beta prefactor for a physical bunch length.
+        # Ocelot tau = c*delta_t, so that length is beta*std(tau).
+        sigma_s = beta * self.sigma_z
+        G = 1.
+        if self.method == "Nagaitsev":
+            xi = (self.sigma_dgamma0 * self.sigma_xy / (beta * gamma * self.emit_n))**2
+            if not np.isfinite(xi) or xi > 1:
+                raise ValueError(
+                    f"Nagaitsev IBS requires xi <= 1 (got {xi:g}). Longitudinal cooling "
+                    "and accompanying transverse heating are not supported by this longitudinal-kick model."
+                )
+            # Eq. (49), with its finite cold-beam limit and stable log near zero.
+            G = (1 - xi**0.25) * np.log1p(xi) / xi if xi > 0 else 1.
 
-        elif self.method == "Nagaitsev":
-            xi = (self.sigma_dgamma0 * self.sigma_xy / (gamma * self.emit_n))**2
-            F = (1 - xi**0.25) * np.log(xi + 1) / xi
-            sigma_gamma = np.sqrt(Clog / 4 * ro_e**2 * Nb / (beta**3 * self.sigma_xy * self.emit_n * self.sigma_z) * F * dz)
-        else:
-            raise ValueError(f"Invalid method '{self.method}'. Choose 'Huang' or 'Nagaitsev'.")
+        variance_gamma = Clog * ro_e**2 * Nb * beta * G * dz / (
+            4 * self.sigma_xy * self.emit_n * sigma_s)
+        if not np.isfinite(variance_gamma) or variance_gamma < 0:
+            raise ValueError("IBS produced an invalid energy-variance increment.")
+        if variance_gamma == 0:
+            return
 
         # Energy spread and update particle momenta
-        sigma_e = sigma_gamma * m_e_GeV / pc
+        sigma_e = np.sqrt(variance_gamma) * m_e_GeV / pc
         p_array.p()[:] += np.random.randn(p_array.n) * sigma_e

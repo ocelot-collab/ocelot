@@ -2,11 +2,13 @@ __author__ = 'Sergey'
 
 from scipy.integrate import simpson
 
-from ocelot.cpbd.optics import trace_z, twiss
-from ocelot.cpbd.beam import *
-from ocelot.cpbd.elements import *
-from ocelot.rad.undulator_params import *
-from ocelot.common.ocelog import *
+from ocelot.cpbd.optics import periodic_twiss, trace_z
+from ocelot.cpbd.beam import Twiss
+from ocelot.cpbd.elements import Bend, RBend, SBend, Undulator
+import numpy as np
+from ocelot.common.globals import Cgamma, Cq, m_e_GeV, pi, speed_of_light
+from ocelot.rad.undulator_params import K2field
+import logging
 from ocelot.cpbd.transformations.transformation import TMTypes
 
 _logger = logging.getLogger(__name__)
@@ -87,7 +89,7 @@ class EbeamParams:
         self.E = tws0.E
 
         if tws0.beta_x == 0 and tws0.beta_y == 0:
-            tws = twiss(lattice, tws0)
+            tws = periodic_twiss(lattice, tws0)
             self.tws0 = tws[0]
 
         if self.E == 0.0:

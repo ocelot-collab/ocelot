@@ -455,11 +455,16 @@ Examples:
 For RK tracking there are now two coordinate contracts:
 
 - `RungeKuttaGlobalTM` integrates and returns the fixed Cartesian field-frame
-  coordinates used by the RK solver; the legacy `RungeKuttaTM` name inherits
-  this behavior for backwards compatibility
+  positions and normalized mechanical momenta; the legacy `RungeKuttaTM` name
+  inherits this behavior. Only the low-level `rk_track_in_field` uses slopes
 - `RungeKuttaOcelotTM` uses the same RK field integration but tracks an
   internal zero reference particle and converts the beam back to Ocelot
-  coordinates relative to the transported reference trajectory
+  coordinates relative to the transported reference trajectory. Slices use the
+  original element-entrance reference, and all particle coordinates reach the
+  same exit normal plane. No canonical vector-potential terms are added.
+
+See [RK corrections and remaining work](../README_RK_COORDINATES.md) for timing,
+slicing, CSR/SR integration and the limits of the mechanical coordinate convention.
 
 ### 3. Atom hook surface
 
@@ -513,6 +518,7 @@ The columns below deliberately separate:
 | --- | --- | --- | --- | --- | --- |
 | `Aperture` | No | `TransferMap` via generic `Element` first-order fallback | `TransferMap`, `SecondTM` | none | No dedicated aperture-specific transformation; mainly a holder for aperture metadata and offsets. |
 | `Marker` | No | `TransferMap` via generic `Element` first-order fallback | `TransferMap`, `SecondTM` | none | Zero-length reference point. |
+| `SRot` / `YRot` | No | Identity | `TransferMap`, `SecondTM` | none | EuXFEL survey-only rotations with identity particle maps. From aligned axes, `SRot(a)` gives `PSI = +a` and `YRot(a)` gives `THETA = -a`. Each acts about its local axis at zero length. |
 | `Monitor` | No | `TransferMap` via generic `Element` first-order fallback | `TransferMap`, `SecondTM` | none | Diagnostic state such as `x`, `y`, `x_ref`, `y_ref` lives on the atom. |
 | `Matrix` | No | `TransferMap` from stored `R` / `B` data | `TransferMap`, `SecondTM` | none | Full-element maps use the stored `R` / `B` / `T` data. Partial slices are intentionally limited: `first_order_only=True` returns a drift-like first-order optics approximation with linearly scaled `delta_e`, while active partial tracking slices raise. |
 | `UnknownElement` | No | `TransferMap` via inherited `Magnet` first-order hook | `TransferMap`, `SecondTM`, `KickTM` | none | Legacy placeholder family, but its generic `Magnet` hook surface is now declared explicitly. |
@@ -522,13 +528,13 @@ The columns below deliberately separate:
 
 | Family | Has edge | Linear optics / Twiss path | Declared / selectable active TMs | Extra internal or legacy-buildable paths | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `Drift` | No | `TransferMap` via `DriftAtom` first-order hook | `TransferMap`, `SecondTM`, `KickTM`, `RungeKuttaGlobalTM`, `RungeKuttaOcelotTM`, `RungeKuttaTM`, `RungeKuttaTrTM` | none | Useful no-edge reference family; with an attached `mag_field`, RK can behave as a generic field region. |
+| `Drift` | No | `TransferMap` via `DriftAtom` first-order hook | `TransferMap`, `SecondTM`, `ExactDriftTM`, `KickTM`, `RungeKuttaGlobalTM`, `RungeKuttaOcelotTM`, `RungeKuttaTM`, `RungeKuttaTrTM` | none | Useful no-edge reference family; `ExactDriftTM` keeps the normal linear optics path but uses exact field-free particle tracking and path-length update. With an attached `mag_field`, RK can behave as a generic field region. |
 | `Quadrupole` | No | `TransferMap` via inherited `Magnet` first-order hook | `TransferMap`, `SecondTM`, `KickTM`, `RungeKuttaGlobalTM`, `RungeKuttaOcelotTM`, `RungeKuttaTM`, `RungeKuttaTrTM` | none | Wrapper also exposes convenience properties `k1l` and `k2l`; RK uses the hard-edge quadrupole field unless `mag_field` is attached. |
 | `Sextupole` | No | `TransferMap` via inherited `Magnet` first-order hook | `TransferMap`, `SecondTM`, `KickTM`, `RungeKuttaGlobalTM`, `RungeKuttaOcelotTM`, `RungeKuttaTM`, `RungeKuttaTrTM` | none | `KickTM` remains the compact nonlinear tracking path; RK uses the hard-edge sextupole field unless `mag_field` is attached. |
 | `Octupole` | No | `TransferMap` via inherited `Magnet` first-order hook | `TransferMap`, `SecondTM`, `KickTM`, `RungeKuttaGlobalTM`, `RungeKuttaOcelotTM`, `RungeKuttaTM`, `RungeKuttaTrTM` | none | `k3` enters `KickTM` and the hard-edge RK field; `SecondTM` still comes from inherited generic `Magnet` second-order hooks. |
 | `Solenoid` | No | `TransferMap` via solenoid-specific first-order hook | `TransferMap`, `SecondTM`, `RungeKuttaGlobalTM`, `RungeKuttaOcelotTM`, `RungeKuttaTM`, `RungeKuttaTrTM` | none | `SecondTM` currently comes from the generic `Element` second-order fallback; RK uses a hard-edge longitudinal field. |
 | `Hcor` / `Vcor` | No | `TransferMap` via `CorAtom` first-order hook | `TransferMap`, `SecondTM` | none | These are not `Magnet` subclasses, so they do not inherit generic kick hooks. |
-| `XYQuadrupole` | No | `TransferMap` via `XYQuadrupoleAtom` first-order hook | `TransferMap` only | the atom also has `SecondTM` and inherited `KickTM` hook surface, but the wrapper intentionally exposes only first-order active tracking | Important wrapper-level exception. |
+| `XYQuadrupole` | No | analytical weak-curvature `TransferMap` via `XYQuadrupoleAtom` | `TransferMap` only | inherited magnetic hooks are not supported tracking paths; the second-order hook raises explicitly | Position-dependent curvature requires the family-specific slice builder. |
 | `Bend`, `SBend`, `RBend` | Yes | `TransferMap` via bend entrance/main/exit first-order hooks | `TransferMap`, `SecondTM`, `KickTM`, `RungeKuttaGlobalTM`, `RungeKuttaOcelotTM`, `RungeKuttaTM`, `RungeKuttaTrTM` | none | `KickTM` is declared here because the bend atoms do provide the full inherited `Magnet` kick hook family, including edges. |
 
 ### RF, field-integrated, and special families
@@ -540,6 +546,61 @@ The columns below deliberately separate:
 | `TDCavity` | No | `TransferMap` via `TDCavityAtom` first-order hook | `TransferMap`, `SecondTM` | none | A straightforward no-edge RF family that follows the normal wrapper-declared TM contract. |
 | `Undulator` | No | `TransferMap` via `UndulatorAtom` first-order hook | `TransferMap`, `SecondTM`, `RungeKuttaGlobalTM`, `RungeKuttaOcelotTM`, `RungeKuttaTM`, `RungeKuttaTrTM`, `UndulatorTestTM` | none | `MagneticLattice.update_transfer_maps()` also has special-case length handling when a field map is attached. |
 | `Multipole` | No | `TransferMap` via `MultipoleAtom` first-order hook | `MultipoleTM` only | first-order `TransferMap` exists for optics but the wrapper intentionally exposes only `MultipoleTM` as an active tracking method | This first-order path is a linearized multipole optics map, not a pure drift. |
+
+### XYQuadrupole Physics and Slices
+
+`XYQuadrupole` implements the analytical linear model from S. Tomin,
+*Beam Transport Through a Quadrupole with Offsets in Both Transverse Planes*,
+revised v4 (October 2026 update), Eqs. (37)-(42) and Appendices A-B.
+
+- `x_offs=a` and `y_offs=b` are reference entrance offsets from the magnetic
+  axis, measured in the unrolled magnet frame. `x_angle=theta_x0` and
+  `y_angle=theta_y0` are the entrance unit-tangent components `dX/ds` and
+  `dY/ds`, approximately angles in radians. They are not `dX/dZ`, `dY/dZ`.
+  Both default to zero, preserving parallel entry and existing lattices.
+- `l` is reference arc length. Maps act between planes normal to that
+  reference, not the fixed laboratory magnet faces.
+- Particles are deviations from the moving reference. The offsets generate
+  dispersion, not an affine orbit kick; separate `dx`/`dy` translations still
+  use `B = (I - R_rotated) d`.
+- The reference curvatures vary as `hx(s)=k1*(a*Cx(s)+theta_x0*Sx(s))` and
+  `hy(s)=-k1*(b*Cy(s)+theta_y0*Sy(s))`. The transverse focusing remains the ordinary quadrupole
+  focusing; curvature-squared focusing is omitted. The geometric terms
+  quadratic in offsets and entrance angles in `R56`, including their cross
+  terms, are retained as required by the Hamiltonian.
+- The fifth coordinate is Ocelot's `tau=-sigma`; the paper's longitudinal
+  row changes sign. `energy=0` selects the usual ultrarelativistic convention.
+- Dispersion and arrival integrals use regular power series at weak gradient
+  to avoid cancellation in `S-L*C` and the angle-squared timing term.
+- `get_section_tms(delta_l, start_l)` builds
+  `R(start_l + delta_l) @ inv(R(start_l))` for both tracking and optics.
+  Reusing the entrance map at every slice would reset the reference and give
+  step-dependent dispersion and timing.
+- `get_transfer_geometry()` integrates the Bishop position/frame equations
+  with the same varying curvatures, returning midpoint and exit geometry.
+  It returns `d=W_in.T @ (r-r_in)` and `Q=W_in.T @ W` as in Appendix B.
+  Thus the initial frame is identity in these incoming-reference coordinates;
+  the entrance rotation must not be applied a second time. `tilt` rolls these
+  relative positions and frames about the incoming tangent.
+  SciPy is loaded only when a curved survey is requested.
+- CSR's analytical trajectory uses these same curvatures. Its RK trajectory
+  instead follows the ideal magnet field, transformed with the paper's
+  minimal-rotation entrance frame. This includes the field's longitudinal
+  component in incoming-reference coordinates for angled entry.
+
+For example, `XYQuadrupole(l=1, k1=1, x_offs=0.02, y_offs=0.03,
+x_angle=0.01, y_angle=-0.005)` has both entrance offsets and directions.
+See `demos/ebeam/xyquadrupole.py` for a runnable optics and survey example.
+
+The model requires small reference angles and `abs(k1)*X0(s)**2 << 1` and
+`abs(k1)*Y0(s)**2 << 1` along the magnet. It is a first-order body model;
+fringe fields and the paper's cubic-Hamiltonian extension are not implemented.
+The mechanical face length `L_Z` is not an alternative constructor length:
+stopping at `Z=L_Z` and projecting particles onto that face remain separate
+operations. Survey here follows the analytical reference, not the exact
+ideal-field Lorentz reference used when CSR's RK option is enabled.
+`SecondTM` remains unsupported. Focused physics and integration tests live in
+`unit_tests/cpbd/elements/test_xyquadrupole.py`.
 
 ### Matrix Slice Policy
 
@@ -646,6 +707,7 @@ Elements without edges usually implement only the `main` variant.
 
 - `create_first_order_*_params(...)`
 - `create_second_order_*_params(...)`
+- `create_exact_drift_*_params(...)`
 - `create_cavity_tm_*_params(...)`
 - `create_kick_*_params(...)`
 - `create_runge_kutta_*_params(...)`
@@ -660,6 +722,7 @@ Typical examples:
 
 - `tm_params/first_order_params.py`
 - `tm_params/second_order_params.py`
+- `tm_params/exact_drift_params.py`
 - `tm_params/cavity_params.py`
 - `tm_params/kick_params.py`
 - `tm_params/runge_kutta_params.py`
@@ -676,6 +739,7 @@ Overview:
 | `TMParams` | base marker class | all transformations | shared boundary type between atom hooks and transformations |
 | `FirstOrderParams` | `R`, `B`, `tilt` | `TransferMap` and as base for several other param classes | linear map plus additive offset and roll angle |
 | `SecondOrderParams` | `R`, `B`, `T`, `tilt`, `dx`, `dy` | `SecondTM` | linear part plus second-order tensor and source offsets used when the atom built the nonlinear map |
+| `ExactDriftParams` | `dx`, `dy`, `tilt` | `ExactDriftTM` | wrapper-visible geometry for the exact field-free drift map; energy-dependent longitudinal factors are computed by the transformation |
 | `CavityParams` | `R`, `B`, `tilt`, `v`, `freq`, `phi` | `CavityTM`, `TWCavityTM` | linear cavity map plus RF settings needed for energy gain and longitudinal RF terms |
 | `KickParams` | `dx`, `dy`, `tilt`, `angle`, `k1`, `k2`, `k3` | `KickTM` | strengths and offsets for algorithmic kick tracking rather than a prebuilt matrix |
 | `RungeKuttaParams` | `mag_field` callable | `RungeKuttaGlobalTM`, `RungeKuttaOcelotTM`, `RungeKuttaTM`, `RungeKuttaTrTM` | field callback used by the integrator; global RK returns fixed-frame trajectory coordinates, Ocelot RK converts back to coordinates relative to the transported reference trajectory |
@@ -696,6 +760,7 @@ Typical examples:
 
 - `transformations/transfer_map.py`
 - `transformations/second_order.py`
+- `transformations/exact_drift.py`
 - `transformations/cavity.py`
 - `transformations/kick.py`
 - `transformations/runge_kutta.py`
@@ -719,6 +784,7 @@ Examples:
 
 - `TransferMap` applies `R` and `B`
 - `SecondTM` applies `R`, `B`, and `T`
+- `ExactDriftTM` computes field-free drift algorithmically from the full longitudinal momentum
 - `CavityTM` uses cavity-specific metadata in addition to the linear map
 - `KickTM` computes the kick algorithmically instead of consuming a ready-made matrix
 

@@ -1,5 +1,12 @@
 """Test of the demo file demos/ebeam/dba_tracking.py"""
 
+from ocelot.cpbd.beam.core import Twiss
+from ocelot.cpbd.beam.particle import Particle
+from ocelot.cpbd.navi import Navigator
+from ocelot.cpbd.optics import lattice_transfer_map, periodic_twiss
+from ocelot.cpbd.track import tracking_step
+
+
 import os
 import sys
 from copy import copy
@@ -33,7 +40,7 @@ def test_twiss(lattice, parametr=None, update_ref_values=False):
     tw0.x = 0.1
     tw0.y = 0.2
     
-    tws = twiss(lattice, tw0, nPoints=1000)
+    tws = periodic_twiss(lattice, tw0, nPoints=1000)
 
     tws = obj2dict(tws)
     

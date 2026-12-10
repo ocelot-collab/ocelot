@@ -1,5 +1,12 @@
 """Test of the demo file demos/ebeam/tune_shift.py"""
 
+from ocelot.cpbd.beam.core import Beam, Twiss
+from ocelot.cpbd.beam.particle import Particle
+from ocelot.cpbd.optics import lattice_transfer_map, periodic_twiss
+from ocelot.cpbd.track import Track_info, freq_analysis, track_nturns
+from time import time
+
+
 import os
 import sys
 import numpy as np
@@ -35,7 +42,7 @@ def test_twiss(lattice, update_ref_values=False):
     beam.I = 0.1 #A
 
     tw0 = Twiss(beam)
-    tws = twiss(lattice, tw0, nPoints=1000)
+    tws = periodic_twiss(lattice, tw0, nPoints=1000)
     
     mu_y_no_u = 1.0 - tws[-1].muy % (2.0*np.pi) / (2.0*np.pi)
     

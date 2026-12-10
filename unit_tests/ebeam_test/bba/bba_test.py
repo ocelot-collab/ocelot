@@ -1,5 +1,14 @@
 """Test of the demo file demos/ebeam/dba.py"""
 
+from ocelot.cpbd.beam.particle import Particle
+from ocelot.cpbd.elements import Cavity, Drift, Undulator
+from ocelot.cpbd.elements.monitor import Monitor
+from ocelot.cpbd.elements.quadrupole import Quadrupole
+from ocelot.cpbd.magnetic_lattice import MagneticLattice
+from ocelot.cpbd.optics import lattice_transfer_map, twiss
+from ocelot.cpbd.transformations.second_order import SecondTM
+
+
 import os
 import sys
 import time
@@ -648,6 +657,44 @@ def test_bpm_read_vs_energy(lattice, update_ref_values: bool = False):
     cmp_lists_of_mats("My", My, ref["My"], energies, results)
 
     assert check_result(results)
+
+
+def test_energy_scan_tracks_at_the_requested_entrance_energy():
+    und = Undulator(lperiod=0.04, nperiods=125, Kx=3)
+    bpm = Monitor()
+    lat = MagneticLattice([und, bpm])
+    energies = [1., 2.]
+    y0 = 100e-6
+    _, readings = bba.read_bpm_trajectories_vs_energy(
+        lat, [], [bpm], energies, Eref=2., Yinit=(y0, 0.), plot=False,
+    )
+    expected = [und.R(energy)[0][2, 2] * y0 for energy in energies]
+    np.testing.assert_allclose(np.ravel(readings), expected, atol=1e-14)
+    assert abs(expected[1] - expected[0]) > 20e-6
+
+
+def test_quad_offset_after_acceleration_is_visible_only_downstream():
+    before, after, end = Monitor(), Monitor(), Monitor()
+    cavity = Cavity(l=0.4, v=0.5, phi=0., freq=1.3e9)
+    quad = Quadrupole(l=0.3, k1=0.8)
+    und = Undulator(lperiod=0.04, nperiods=125, Kx=3)
+    drift = Drift(l=2.)
+    lat = MagneticLattice([cavity, before, quad, und, after, drift, end],
+                          method={Drift: SecondTM})
+    bpms = [end, before, after]
+    energies = [1., 2.]
+    _, _, _, pys = bba.generate_response_matrices_for_energies(
+        lat, [quad], bpms, energies, Eref=1.,
+    )
+    assert isinstance(drift.tms[0], SecondTM)
+    quad.dy = 100e-6
+    _, readings = bba.read_bpm_trajectories_vs_energy(
+        lat, [quad], bpms, energies, Eref=1., plot=False,
+    )
+    for py, measured in zip(pys, readings):
+        np.testing.assert_allclose(measured, py[:, 0] * quad.dy, atol=1e-14)
+        assert measured[1] == 0.
+        assert abs(measured[0]) > abs(measured[2]) > 0.
 
 
 def test_build_full_matrix_shape_and_blocks():

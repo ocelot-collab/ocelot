@@ -7,16 +7,25 @@ import socket
 import errno
 import math
 
-from ocelot.rad.fel import *
-from ocelot.cpbd.beam import * # Twiss, Beam, gauss_from_twiss, ParticleArray
-from ocelot.cpbd.elements import *
-from ocelot.utils.launcher import *
-from ocelot.common.math_op import *
-from ocelot.optics.wave import *
+from ocelot.rad.fel import calculateFelParameters
+from ocelot.cpbd.beam import Beam, BeamArray, ParticleArray, Twiss
+from ocelot.cpbd.elements import Hcor, Quadrupole, Undulator, UnknownElement, Vcor
+from ocelot.utils.launcher import MpiLauncher, NewLauncher
+from ocelot.common.math_op import peaks
+import numpy as np
+import os
+import time
+from copy import deepcopy
+from ocelot.common.globals import h_eV_s, m_e_GeV, m_e_eV, pi, q_e, speed_of_light
+from ocelot.common.math_op import find_nearest_idx
+from ocelot.common.py_func import filename_from_path
+from ocelot.optics.wave import RadiationField, calc_ph_sp_dens, wigner_out
 from ocelot.cpbd.magnetic_lattice import MagneticLattice
 from ocelot.rad.undulator_params import UndulatorParameters
 # from ocelot.optics.utils import calc_ph_sp_dens
-from ocelot.common.ocelog import *
+import logging
+from copy import copy
+from ocelot.common.ocelog import ind_str
 
 _logger = logging.getLogger(__name__) 
 
@@ -868,13 +877,13 @@ class GenesisElectronDist:
         xp = self.xp
         yp = self.yp
 
-        mean_x2 = mean(x**2)
-        mean_y2 = mean(y**2)
-        mean_px2 = mean(xp**2)
-        mean_py2 = mean(yp**2)
-        mean_xpx = mean(x * xp)
-        mean_ypy = mean(y * yp)
-        mean_g = mean(self.g)
+        mean_x2 = np.mean(x**2)
+        mean_y2 = np.mean(y**2)
+        mean_px2 = np.mean(xp**2)
+        mean_py2 = np.mean(yp**2)
+        mean_xpx = np.mean(x * xp)
+        mean_ypy = np.mean(y * yp)
+        mean_g = np.mean(self.g)
 
         tws.emit_x = mean_g * (mean_x2 * mean_px2 - mean_xpx**2)**0.5 / mean_g
         tws.emit_y = mean_g * (mean_y2 * mean_py2 - mean_ypy**2)**0.5 / mean_g
@@ -1378,7 +1387,7 @@ def assemble(fileName, remove=1, overwrite=0, ram=1, debug=1):
     else:
         for i, n in enumerate(fins):
             if debug > 1:
-                tot = size(fins)
+                tot = np.size(fins)
                 _logger.log(5, ind_str + 'slice {} of {}'.format(i,tot))
             # if i/N>=index:
                 # sys.stdout.write(str(index)+'%.')
@@ -2403,7 +2412,7 @@ def dpa2edist(out, dpa, num_part=1e5, smear=1, debug=1):
 
 def read_edist_file_out(out, debug=1):
 
-    return read_dist_file(out.filePath + '.edist', debug=debug)
+    return read_edist_file(out.filePath + '.edist', debug=debug)
 
 
 def read_edist_file(filePath, **kwargs):
@@ -3056,10 +3065,10 @@ def transform_beam_twiss(beam, transform=None, s=None):
         else:
             idx = find_nearest_idx(beam.s, s)
 
-        g1x = np.matrix([[beam.beta_x[idx], beam.alpha_x[idx]],
+        g1x = np.array([[beam.beta_x[idx], beam.alpha_x[idx]],
                          [beam.alpha_x[idx], (1 + beam.alpha_x[idx]**2) / beam.beta_x[idx]]])
 
-        g1y = np.matrix([[beam.beta_y[idx], beam.alpha_y[idx]],
+        g1y = np.array([[beam.beta_y[idx], beam.alpha_y[idx]],
                          [beam.alpha_y[idx], (1 + beam.alpha_y[idx]**2) / beam.beta_y[idx]]])
         
         # temporary legacy support
@@ -3074,10 +3083,10 @@ def transform_beam_twiss(beam, transform=None, s=None):
             b2y = transform[1][0]
             a2y = transform[1][1]
 
-        g2x = np.matrix([[b2x, a2x],
+        g2x = np.array([[b2x, a2x],
                          [a2x, (1 + a2x**2) / b2x]])
 
-        g2y = np.matrix([[b2y, a2y],
+        g2y = np.array([[b2y, a2y],
                          [a2y, (1 + a2y**2) / b2y]])
 
         Mix, Mx = find_transform(g1x, g2x)
@@ -3091,15 +3100,15 @@ def transform_beam_twiss(beam, transform=None, s=None):
         alphay_new = []
 
         for i in range(beam.len()):
-            g1x = np.matrix([[beam.beta_x[i], beam.alpha_x[i]],
+            g1x = np.array([[beam.beta_x[i], beam.alpha_x[i]],
                              [beam.alpha_x[i], (1 + beam.alpha_x[i]**2) / beam.beta_x[i]]])
 
-            gx = Mix.T * g1x * Mix
+            gx = Mix.T @ g1x @ Mix
 
-            g1y = np.matrix([[beam.beta_y[i], beam.alpha_y[i]],
+            g1y = np.array([[beam.beta_y[i], beam.alpha_y[i]],
                              [beam.alpha_y[i], (1 + beam.alpha_y[i]**2) / beam.beta_y[i]]])
 
-            gy = Miy.T * g1y * Miy
+            gy = Miy.T @ g1y @ Miy
 
             # print i, gx[0,1], g1x[0,1]
 
@@ -3144,28 +3153,42 @@ def get_beam_peak(beam):
     return beam[idx]
     
 
-def find_transform(g1, g2):
+def find_transform(g1: np.ndarray, g2: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     '''
-    find transform from twiss matrix g1 to g2: x -> M x, g -> Mi.T g M
+    Find transforms between Twiss matrices g1 and g2.
+
+    Inputs use the Genesis layout [[beta, alpha], [alpha, gamma]].
+    The first result transforms these matrices as Mi.T @ g1 @ Mi = g2.
+    The second transports particle coordinates (x, x') to the new beam
+    ellipse, whose covariance has -alpha in the off-diagonal entries.
     '''
+    g1, g2 = np.asarray(g1), np.asarray(g2)
     l1, u1 = np.linalg.eig(g1)
     l2, u2 = np.linalg.eig(g2)
 
-    M1 = np.matrix([[u1[0, 0], u1[1, 0]],
+    # Real symmetric Twiss matrices have real eigenpairs. Some NumPy versions
+    # return complex dtype even with zero imaginary parts; do not propagate
+    # that dtype into beam beta/alpha and subsequent real phase calculations.
+    # Keep the existing eigenpair ordering and transformation convention.
+    l1, u1 = np.real_if_close(l1), np.real_if_close(u1)
+    l2, u2 = np.real_if_close(l2), np.real_if_close(u2)
+
+    M1 = np.array([[u1[0, 0], u1[1, 0]],
                     [-u1[1, 0], u1[0, 0]]])
 
     d = np.sqrt(l1[0] / l2[0])
 
-    M2 = np.matrix([[d, 0],
+    M2 = np.array([[d, 0],
                     [0, 1.0 / d]])
 
-    M2d = np.matrix([[1. / d, 0],
-                     [0, d]])
 
-    M3 = np.matrix([[u2[0, 0], -u2[1, 0]],
+    M3 = np.array([[u2[0, 0], -u2[1, 0]],
                     [u2[1, 0], u2[0, 0]]])
 
-    return np.linalg.inv(M3 * M2 * M1), M3 * M2d * M1
+    twiss_map = np.linalg.inv(M3 @ M2 @ M1)
+    momentum_sign = np.diag([1., -1.])
+    particle_map = momentum_sign @ twiss_map.T @ momentum_sign
+    return twiss_map, particle_map
 
 
 def write_beam_file(filePath, beam, debug=0):
@@ -3567,10 +3590,10 @@ def transform_beam_file(beam_file=None, out_file='tmp.beam', s=None, transform=[
         # if 'alphax' not in beam.keys() or if 'alphay' not in beam.keys():
 
         print ('transforming')
-        g1x = np.matrix([[beam.betax[idx], beam.alphax[idx]],
+        g1x = np.array([[beam.betax[idx], beam.alphax[idx]],
                          [beam.alphax[idx], (1 + beam.alphax[idx]**2) / beam.betax[idx]]])
 
-        g1y = np.matrix([[beam.betay[idx], beam.alphay[idx]],
+        g1y = np.array([[beam.betay[idx], beam.alphay[idx]],
                          [beam.alphay[idx], (1 + beam.alphay[idx]**2) / beam.betay[idx]]])
 
         b2x = transform[0][0]
@@ -3579,10 +3602,10 @@ def transform_beam_file(beam_file=None, out_file='tmp.beam', s=None, transform=[
         b2y = transform[1][0]
         a2y = transform[1][1]
 
-        g2x = np.matrix([[b2x, a2x],
+        g2x = np.array([[b2x, a2x],
                          [a2x, (1 + a2x**2) / b2x]])
 
-        g2y = np.matrix([[b2y, a2y],
+        g2y = np.array([[b2y, a2y],
                          [a2y, (1 + a2y**2) / b2y]])
 
         Mix, Mx = find_transform(g1x, g2x)
@@ -3603,15 +3626,15 @@ def transform_beam_file(beam_file=None, out_file='tmp.beam', s=None, transform=[
         py_new = []
 
         for i in range(len(beam.z)):
-            g1x = np.matrix([[beam.betax[i], beam.alphax[i]],
+            g1x = np.array([[beam.betax[i], beam.alphax[i]],
                              [beam.alphax[i], (1 + beam.alphax[i]**2) / beam.betax[i]]])
 
-            gx = Mix.T * g1x * Mix
+            gx = Mix.T @ g1x @ Mix
 
-            g1y = np.matrix([[beam.betay[i], beam.alphay[i]],
+            g1y = np.array([[beam.betay[i], beam.alphay[i]],
                              [beam.alphay[i], (1 + beam.alphay[i]**2) / beam.betay[i]]])
 
-            gy = Miy.T * g1y * Miy
+            gy = Miy.T @ g1y @ Miy
 
             # print i, gx[0,1], g1x[0,1]
 
@@ -3622,13 +3645,13 @@ def transform_beam_file(beam_file=None, out_file='tmp.beam', s=None, transform=[
             alphay_new.append(gy[0, 1])
 
             '''
-            zx = np.matrix([beam.x[i], beam.px[i]])
-            zx = Mix * zx
+            zx = np.array([beam.x[i], beam.px[i]])
+            zx = Mix @ zx
             x_new.appned(zx[0]) 
             px_new.appned(zx[1])
 
-            zy = np.matrix([beam.y[i], beam.py[i]])
-            zy = Miy * zy
+            zy = np.array([beam.y[i], beam.py[i]])
+            zy = Miy @ zy
             y_new.appned(zy[0]) 
             py_new.appned(zy[1])
             '''
@@ -3708,18 +3731,20 @@ def transform_beam_file(beam_file=None, out_file='tmp.beam', s=None, transform=[
 
 
 def test_beam_transform(beta1=10.0, alpha1=-0.1, beta2=20, alpha2=2.2):
+    import matplotlib.pyplot as plt
+    from ocelot.cpbd.beam import gauss_from_twiss
 
     ex = 1.0
 
-    g1 = np.matrix([[beta1, alpha1],
+    g1 = np.array([[beta1, alpha1],
                     [alpha1, (1 + alpha1**2) / beta1]])
 
-    g2 = np.matrix([[beta2, alpha2],
+    g2 = np.array([[beta2, alpha2],
                     [alpha2, (1 + alpha2**2) / beta2]])
 
     Mi, M = find_transform(g1, g2)
 
-    g = Mi.T * g1 * Mi
+    g = Mi.T @ g1 @ Mi
 
     print ('g1=' + str(g1))
     print ('g2=' + str(g2))
@@ -3735,16 +3760,16 @@ def test_beam_transform(beta1=10.0, alpha1=-0.1, beta2=20, alpha2=2.2):
     xp3 = []
 
     for i in range(5000):
-        x_, xp_ = gaussFromTwiss(ex, beta1, alpha1)
+        x_, xp_ = gauss_from_twiss(ex, beta1, alpha1)
         x.append(x_)
         xp.append(xp_)
 
-        u = M * np.matrix([[x_, xp_]]).T
+        u = M @ np.array([[x_, xp_]]).T
 
         x3.append(u[0, 0])
         xp3.append(u[1, 0])
 
-        x_, xp_ = gaussFromTwiss(ex, beta2, alpha2)
+        x_, xp_ = gauss_from_twiss(ex, beta2, alpha2)
         x2.append(x_)
         xp2.append(xp_)
 
@@ -3906,7 +3931,7 @@ def cut_lattice(lat, n_cells, elem_in_cell=4):
     reads MagneticLattice()
     returns MagneticLattice() without first n_cells*elem_in_cell elements
     '''
-    n_cells=np.ceil(n_cells).astype(np.int)
+    n_cells = int(np.ceil(n_cells))
     lat_new = deepcopy(lat)
     del lat_new.sequence[0:elem_in_cell * (n_cells)]
     return lat_new

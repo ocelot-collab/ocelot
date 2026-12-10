@@ -8,17 +8,16 @@ import logging
 import time
 
 import numpy as np
-from scipy.integrate import cumulative_trapezoid
 
 from ocelot.common import math_op
 from ocelot.common.globals import m_e_GeV, pi, speed_of_light
-from ocelot.cpbd.beam import Particle, s_to_cur
+from ocelot.cpbd.beam import ParticleArray, s_to_cur
 from ocelot.cpbd.elements.bend import Bend
 from ocelot.cpbd.elements.rbend import RBend
 from ocelot.cpbd.elements.sbend import SBend
 from ocelot.cpbd.elements.undulator import Undulator
 from ocelot.cpbd.elements.xyquadruple import XYQuadrupole
-from ocelot.cpbd.high_order import arcline, rk_track_in_field
+from ocelot.cpbd.high_order import arcline, rk_track_in_field, _rk_reference
 from ocelot.cpbd.physics_proc import PhysProc
 
 
@@ -74,7 +73,7 @@ def csr_convolution(a, b):
     a_pad = np.pad(a, (0, K - P), 'constant', constant_values=(0))
     b_pad = np.pad(b, (0, K - Q), 'constant', constant_values=(0))
     c = ifft(fft(a_pad)*fft(b_pad))
-    c = c[0:L-1].real
+    c = c[:L].real
     return c
 
 
@@ -101,6 +100,14 @@ class CSRConfigurationError(RuntimeError):
     pass
 
 
+def _validate_binning(charge_binning_fraction, n_bin, m_bin):
+    if not np.isfinite(charge_binning_fraction) or not 0 <= charge_binning_fraction <= 1:
+        raise CSRConfigurationError("charge_binning_fraction must be between 0 and 1")
+    for name, value in (("n_bin", n_bin), ("m_bin", m_bin)):
+        if not isinstance(value, (int, np.integer)) or value < 1:
+            raise CSRConfigurationError(f"{name} must be a positive integer")
+
+
 class Smoothing:
     def __init__(self):
         self.print_log = False
@@ -115,6 +122,7 @@ class Smoothing:
     def q_per_step_ip2_py(N_BIN, Q_BIN, BIN0, BIN1, NSIG, RMS, step, Nz, z1):
         Nz = int(Nz)
         charge_per_step = np.zeros(Nz)
+        weights = np.empty(Nz)
 
         for nb in range(N_BIN):
             qbin = Q_BIN[nb]
@@ -128,11 +136,17 @@ class Smoothing:
             k1 = int(min(Nz, max(1, np.floor(a))))
             b = bb / step + 1
             k2 = int(min(Nz, max(1, np.ceil(b))))
-            fact = step / (np.sqrt(2 * pi) * sigma)
-            for k in range(k1, k2):
+            # Normalize the truncated, sampled Gaussian so that each window
+            # deposits its full charge, including on a quantized mesh.
+            normalization = 0.
+            for k in range(k1, k2 + 1):
                 xx = (k - 1) * step
-                yy = fact * np.exp(-0.5 * ((xx - mitte) / sigma) ** 2)
-                charge_per_step[int(k - 1)] += yy * qbin
+                weights[k - 1] = np.exp(-0.5 * ((xx - mitte) / sigma) ** 2)
+                normalization += weights[k - 1]
+            if normalization == 0:
+                raise ValueError("CSR mesh does not resolve a Gaussian bin; reduce mesh_step_quantum")
+            for k in range(k1, k2 + 1):
+                charge_per_step[k - 1] += weights[k - 1] * (qbin / normalization)
         return charge_per_step
 
     def Q2EQUI(self, q, BS_params, SBINB, NBIN):
@@ -148,53 +162,58 @@ class Smoothing:
         M_BIN = multiple binning(with shifted bins)
         smoothing.....................
         IP_method = 0 / 1 / 2 for rectangular / triangular / gauss
-        SP = ? parameter for gauss
+        SP = Gaussian RMS width divided by the full bin width
         sigma_min = minimal sigma, if IP_method == 2
-        step_unit = if positive --> step=integer * step_unit
+        mesh_step_quantum = optional seventh entry, in metres. Positive values
+            round the automatic mesh spacing to the nearest positive integer
+            multiple of this value and align the mesh bounds to that spacing.
+            Nonpositive values leave the spacing automatic.
         output
         z1, z2, Nz = equidistant mesh(Nz meshlines)
         charge_per_step = charge per step, charge_per_step(1:Nz)
         bins might overlapp!
         """
 
+        _validate_binning(*BS_params[:3])
         N_BIN = BS_params[1]
         M_BIN = BS_params[2]
         K_BIN = N_BIN * M_BIN  # number of sub - bins
         I_BIN = K_BIN - (M_BIN - 1)  # number of bin intervalls
         # put charges to sub - bins
-        Q_BIN = np.zeros(K_BIN)
-        n2 = 0
+        counts = np.asarray(NBIN, dtype=np.intp)
         if np.size(q) == 1:
-            for k in range(K_BIN):
-                if NBIN[k] > 0:
-                    n1 = n2 + 1
-                    n2 = n2 + NBIN[k]
-                    Q_BIN[k] = q * (n2 - n1 + 1)
+            Q_BIN = np.multiply(q, counts, dtype=float)
         else:
-            for k in range(K_BIN):
-                if NBIN[k] > 0:
-                    n1 = n2 + 1
-                    n2 = n2 + NBIN[k]
-                    Q_BIN[k] = np.sum(q[int(n1-1):int(n2)])
+            ends = np.cumsum(counts)
+            occupied = counts > 0
+            starts = ends - counts
+            Q_BIN = np.zeros(K_BIN)
+            # Exclude empty bins: reduceat treats repeated indices as singletons.
+            Q_BIN[occupied] = np.add.reduceat(q[:ends[-1]], starts[occupied])
 
-        # put sub - bins to bins
-        qsum = np.append([0], np.cumsum(Q_BIN))
+        # Share each sub-bin's charge between the windows that contain it.
+        # Interior sub-bins occur in M_BIN windows; edge sub-bins occur in fewer.
+        coverage = np.minimum(np.arange(1, K_BIN + 1), np.arange(K_BIN, 0, -1))
+        coverage = np.minimum(coverage, min(M_BIN, I_BIN))
+        qsum = np.append([0], np.cumsum(Q_BIN / coverage))
         BIN = [SBINB[0:I_BIN], SBINB[M_BIN + np.arange(I_BIN)]]
-        Q_BIN = (qsum[M_BIN + np.arange(I_BIN)] - qsum[0:I_BIN])/M_BIN
+        Q_BIN = qsum[M_BIN + np.arange(I_BIN)] - qsum[0:I_BIN]
 
         # ......................................................................
 
         # interpolation parameters
         IP_method = BS_params[3]
+        if IP_method not in (0, 1, 2):
+            raise CSRConfigurationError("ip_method must be 0, 1 or 2")
         SP = BS_params[4]
         if SP <= 0:
             SP = 0.5
 
         sigma_min = max(0, BS_params[5])
         if len(BS_params) < 7:
-            step_unit = 0
+            mesh_step_quantum = 0
         else:
-            step_unit = max(0, BS_params[6])
+            mesh_step_quantum = max(0, BS_params[6])
 
         # define mesh
         N_BIN = len(BIN[0])
@@ -209,37 +228,46 @@ class Smoothing:
             #MITTE = 0.5 * (BIN[0][:] + BIN[1][:])
             #RMS = SP * (BIN[1][:] - BIN[0][:])
             MITTE = 0.5 * (BIN[0] + BIN[1])
-            RMS = SP * (BIN[1] - BIN[0])
-            for nb in range(N_BIN):
-                RMS[nb] = max(RMS[nb], sigma_min)
+            RMS = np.maximum(SP * (BIN[1] - BIN[0]), sigma_min)
             z1 = np.min(MITTE - NSIG * RMS)
             z2 = np.max(MITTE + NSIG * RMS)
-            step = 0.25 * min(RMS)
+            step = 0.25 * np.min(RMS)
         else:
             z1 = np.min(BIN[0][:])
             z2 = np.max(BIN[1][:])
             step = 0.5 * min(BIN[1][:] - BIN[0][:])
+            # Include complete sampling cells at both rectangular edges.
+            z1 -= step
+            z2 += step
 
-        if step_unit > 0:
-            step = step_unit * max(1, np.round(step / step_unit))
+        if not np.isfinite(step) or step <= 0:
+            raise CSRConfigurationError(
+                "CSR smoothing requires positive bin widths or a positive Gaussian sigma_min"
+            )
+
+        if mesh_step_quantum > 0:
+            step = mesh_step_quantum * max(1, np.round(step / mesh_step_quantum))
+            if IP_method != 2:
+                z1 -= step
+                z2 += step
             z1 = step * np.floor(z1 / step)
             z2 = step * np.ceil(z2 / step)
-            Nz = np.round((z2 - z1) / step)
+            Nz = max(1, int(np.round((z2 - z1) / step)))
         else:
-            Nz = np.round((z2 - z1) / step)
+            Nz = max(1, int(np.round((z2 - z1) / step)))
             step = (z2 - z1) / Nz
         charge_per_step = np.zeros(int(Nz))
         if IP_method == 1:
             for nb in range(N_BIN):
                 aa = BIN[0][nb] - z1
                 bb = BIN[1][nb] - z1
-                qps = step * Q_BIN(nb) / (bb - aa)
+                qps = step * Q_BIN[nb] / (bb - aa)
                 a = ((3. * aa - bb) / 2.) / step + 1.
-                k1 = min(Nz, max(1, np.floor(a)))
+                k1 = int(min(Nz, max(1, np.floor(a))))
                 b = ((aa + bb) / 2.) / step + 1.
                 c = ((3. * bb - aa) / 2.) / step + 1.
-                k2 = min(Nz, max(1, np.ceil(c)))
-                for k in range(k1, k2):
+                k2 = int(min(Nz, max(1, np.ceil(c))))
+                for k in range(k1, k2 + 1):
                     w = sample_1(k, a, b, c)
                     charge_per_step[k-1] += w * qps
 
@@ -252,10 +280,10 @@ class Smoothing:
                 bb = BIN[1][nb] - z1
                 qps = step * Q_BIN[nb] / (bb - aa)
                 a = aa / step + 1
-                k1 = min(Nz, max(1, np.floor(a)))
+                k1 = int(min(Nz, max(1, np.floor(a))))
                 b = bb / step + 1
-                k2 = min(Nz, max(1, np.ceil(b)))
-                for k in range(k1, k2):
+                k2 = int(min(Nz, max(1, np.ceil(b))))
+                for k in range(k1, k2 + 1):
                     w = sample_0(k, a, b)
                     charge_per_step[k-1] += w * qps
         return z1, z2, Nz, charge_per_step
@@ -273,14 +301,18 @@ class Smoothing:
         M_BIN = multiple binning(with shifted bins)
         smoothing.....................
         IP_method = 0 / 1 / 2 for rectangular / triangular / gauss
-        SP = ? parameter for gauss
+        SP = Gaussian RMS width divided by the full bin width
         sigma_min = minimal sigma, if IP_method == 2
-        step_unit = if positive --> step=integer * step_unit
+        mesh_step_quantum = optional seventh entry, in metres. Positive values
+            round the automatic mesh spacing to the nearest positive integer
+            multiple of this value and align the mesh bounds to that spacing.
+            Nonpositive values leave the spacing automatic.
         output
         z1, z2, Nz = equidistant mesh(Nz meshlines)
         bins might overlap!
         """
 
+        _validate_binning(*BS_params[:3])
         N_BIN = BS_params[1]
         M_BIN = BS_params[2]
         K_BIN = N_BIN * M_BIN  # number of sub - bins
@@ -291,15 +323,17 @@ class Smoothing:
 
         # interpolation parameters
         IP_method = BS_params[3]
+        if IP_method not in (0, 1, 2):
+            raise CSRConfigurationError("ip_method must be 0, 1 or 2")
         SP = BS_params[4]
         if SP <= 0:
             SP = 0.5
 
         sigma_min = max(0, BS_params[5])
         if len(BS_params) < 7:
-            step_unit = 0
+            mesh_step_quantum = 0
         else:
-            step_unit = max(0, BS_params[6])
+            mesh_step_quantum = max(0, BS_params[6])
 
         # define mesh
         N_BIN = len(BIN[0])
@@ -311,42 +345,43 @@ class Smoothing:
         elif IP_method == 2:
             NSIG = 5
             MITTE = 0.5 * (BIN[0] + BIN[1])
-            RMS = SP * (BIN[1] - BIN[0])
-            for nb in range(N_BIN):
-                RMS[nb] = max(RMS[nb], sigma_min)
+            RMS = np.maximum(SP * (BIN[1] - BIN[0]), sigma_min)
             z1 = np.min(MITTE - NSIG * RMS)
             z2 = np.max(MITTE + NSIG * RMS)
-            step = 0.25 * min(RMS)
+            step = 0.25 * np.min(RMS)
         else:
             z1 = np.min(BIN[0][:])
             z2 = np.max(BIN[1][:])
             step = 0.5 * min(BIN[1][:] - BIN[0][:])
+            z1 -= step
+            z2 += step
 
-        if step_unit > 0:
-            step = step_unit * max(1, np.round(step / step_unit))
+        if not np.isfinite(step) or step <= 0:
+            raise CSRConfigurationError(
+                "CSR smoothing requires positive bin widths or a positive Gaussian sigma_min"
+            )
+
+        if mesh_step_quantum > 0:
+            step = mesh_step_quantum * max(1, np.round(step / mesh_step_quantum))
+            if IP_method != 2:
+                z1 -= step
+                z2 += step
             z1 = step * np.floor(z1 / step)
             z2 = step * np.ceil(z2 / step)
-            Nz = np.round((z2 - z1) / step)
+            Nz = max(1, int(np.round((z2 - z1) / step)))
         else:
-            Nz = np.round((z2 - z1) / step)
+            Nz = max(1, int(np.round((z2 - z1) / step)))
 
         return z1, z2, Nz
 
 
 class SubBinning:
-    def __init__(self, x_qbin, n_bin, m_bin):
-        self.x_qbin = x_qbin
+    def __init__(self, charge_binning_fraction, n_bin, m_bin):
+        self.charge_binning_fraction = charge_binning_fraction
         self.n_bin = n_bin
         self.m_bin = m_bin
         self.print_log = False
-        if nb_flag:
-            logger.debug("SubBinning: NUMBA")
-            self.p_per_subbins = nb.jit(
-                nb.double[:](nb.double[:], nb.double[:], nb.int64), nopython=True)(
-                    self.p_per_subbins_py)
-        else:
-            logger.debug("SubBinning: Python")
-            self.p_per_subbins = self.p_per_subbins_np
+        self.p_per_subbins = self.p_per_subbins_np
 
     @staticmethod
     def p_per_subbins_py(s, SBINB, K_BIN):
@@ -361,11 +396,15 @@ class SubBinning:
 
     @staticmethod
     def p_per_subbins_np(s, SBINB, K_BIN):
-        ib = np.searchsorted(SBINB, s, side='right') - 1
-        NBIN, _ = np.histogram(ib, bins=np.arange(K_BIN + 1))
-        return NBIN
+        # Particles are sorted, so find each boundary in the particle array.
+        # Internal edges belong to the bin on their right; the last is closed.
+        ends = np.empty(K_BIN + 1, dtype=np.intp)
+        ends[0] = 0
+        ends[-1] = len(s)
+        ends[1:-1] = np.searchsorted(s, SBINB[1:K_BIN], side='left')
+        return np.diff(ends).astype(float)
 
-    def subbin_bound(self, q, s, x_qbin, n_bin, m_bin):
+    def subbin_bound(self, q, s, charge_binning_fraction, n_bin, m_bin):
         """
         input
             q         = array/scalar with charges of macro particles (sorted)
@@ -382,7 +421,12 @@ class SubBinning:
         particles are sorted!
         all particles are valid
         """
-        X_QBIN = x_qbin
+        _validate_binning(charge_binning_fraction, n_bin, m_bin)
+        if len(s) < 2 or not np.all(np.isfinite(s)) or s[-1] <= s[0]:
+            raise CSRConfigurationError(
+                "CSR requires at least two particles with a finite, nonzero longitudinal extent"
+            )
+        X_QBIN = charge_binning_fraction
         N_BIN = n_bin
         M_BIN = m_bin
         K_BIN = N_BIN * M_BIN  # number of sub-bins
@@ -391,33 +435,29 @@ class SubBinning:
         # binning intervalls
         # aa=monoton "charge" vector
 
-        if np.size(q) != 1:
-            q_cumsum = np.cumsum(q)
-            q_cumsum_r = q_cumsum - q_cumsum[0]
-            aa = 0.5 * q_cumsum + 0.5 * np.append([0], q_cumsum_r[1:])
-            # aa = 0.5 * np.cumsum(q) + 0.5 * np.append([0], np.cumsum(q[1:]))
+        if X_QBIN == 0:
+            aa = (s - s[0]) / (s[-1] - s[0])
         else:
-            # % aa(1)=q/2; for n=2:Ns, aa(n)=aa(n-1)+q; end
-            aa = q * (np.arange(1, Ns + 1) - 0.5)
-
-        if ne_flag:
-            aa0 = aa[0]
-            aaNs = aa[Ns - 1]
-            s0 = s[0]
-            sNs = s[Ns - 1]
-            # aa = ne.evaluate('(aa - aa0) / (aaNs - aa0)')
-            # bb=monoton "length" vector
-            # bb = ne.evaluate('(s - s0) / (sNs - s0)')
-            # aa=LK of "charge" and "length" vector; avoid zero stepwidth
-            aa = ne.evaluate(
-                '(aa - aa0) / (aaNs - aa0) * X_QBIN +'
-                '(s - s0) / (sNs - s0) * (1 - X_QBIN)')
-        else:
-            aa = (aa - aa[0]) / (aa[Ns - 1] - aa[0])
-            # bb=monoton "length" vector
-            bb = (s - s[0]) / (s[Ns - 1] - s[0])
-            # aa=LK of "charge" and "length" vector; avoid zero stepwidth
-            aa = aa * X_QBIN + bb * (1 - X_QBIN)
+            if np.size(q) != 1:
+                # Locate each particle at the midpoint of its cumulative charge.
+                # This also makes the binning symmetric under bunch reversal.
+                aa = np.cumsum(q) - 0.5 * q
+            else:
+                aa = q * (np.arange(1, Ns + 1) - 0.5)
+            if not np.isfinite(aa[-1] - aa[0]) or aa[-1] == aa[0]:
+                raise CSRConfigurationError("Charge binning requires a nonzero finite charge extent")
+            if ne_flag:
+                aa0 = aa[0]
+                aaNs = aa[Ns - 1]
+                s0 = s[0]
+                sNs = s[Ns - 1]
+                aa = ne.evaluate(
+                    '(aa - aa0) / (aaNs - aa0) * X_QBIN +'
+                    '(s - s0) / (sNs - s0) * (1 - X_QBIN)')
+            else:
+                aa = (aa - aa[0]) / (aa[Ns - 1] - aa[0])
+                bb = (s - s[0]) / (s[Ns - 1] - s[0])
+                aa = aa * X_QBIN + bb * (1 - X_QBIN)
         if np.min(np.diff(aa)) == 0:
             aa = 0.999 * aa + 0.001 * (np.arange(0, Ns)) / (Ns - 1)
 
@@ -448,11 +488,12 @@ class K0_fin_anf:
             self.eval = self.K0_fin_anf_np
 
     @staticmethod
-    def integrate_kernel_np(K, s):
+    def integrate_kernel_np(K: np.ndarray, s: np.ndarray) -> np.ndarray:
+        """Integrate from each upstream s < 0 to the observer, where K(0) = 0."""
         N = K.shape[0]
         a = np.empty(N, dtype=K.dtype)
         a[:-1] = 0.5 * (K[:-1] + K[1:]) * np.diff(s)
-        a[-1] = 0.5 * K[-1] * s[-1]
+        a[-1] = 0.5 * K[-1] * (-s[-1])
         KS = np.cumsum(a[::-1])[::-1]
         return KS
 
@@ -462,7 +503,7 @@ class K0_fin_anf:
         a = np.empty(N, dtype=K.dtype)
         for k in range(N-1):
             a[k] = 0.5 * (K[k] + K[k+1]) * (s[k+1] - s[k])
-        a[N-1] = 0.5 * K[N-1] * s[N-1]
+        a[N-1] = 0.5 * K[N-1] * (-s[N-1])
         # Cumulative sum in reverse order
         KS = np.empty(N, dtype=K.dtype)
         total = 0.0
@@ -540,11 +581,7 @@ class K0_fin_anf:
         w = w[j:]
 
         K = self.K0_1(i, j, R, n, traj[4], traj[5], traj[6], w, gamma)
-        if len(K) > 1:
-            KS = self.integrate_kernel(K, s)
-        else:
-            KS = 0.5 * K[-1] * s[-1]
-        return w, KS
+        return w, self.integrate_kernel(K, s)
 
     def K0_fin_anf_np(self, i, traj, wmin, gamma):
         g2i = 1. / gamma ** 2
@@ -577,11 +614,7 @@ class K0_fin_anf:
               - b2 * (1. - (t4 * t_i[0] + t5 * t_i[1] + t6 * t_i[2]))
               - g2i) * R_inv
              - (1. - beta * x) / w * g2i)
-        if len(K) > 1:
-            KS = self.integrate_kernel_np(K, s)
-        else:
-            KS = 0.5 * K[-1] * s[-1]
-        return w, KS
+        return w, self.integrate_kernel_np(K, s)
 
     def K0_fin_anf_numexpr(self, i, traj, wmin, gamma):
         g2i = 1. / gamma ** 2
@@ -622,11 +655,7 @@ class K0_fin_anf:
             '((beta*(x - n0*t4i - n1*t5i - n2*t6i) -'
             '  b2*(1. - t4*t4i - t5*t5i - t6*t6i) - g2i)/R -'
             ' (1. - beta*x)/w*g2i)')
-        if len(K) > 1:
-            KS = self.integrate_kernel_np(K, s)
-        else:
-            KS = 0.5 * K[-1] * s[-1]
-        return w, KS
+        return w, self.integrate_kernel_np(K, s)
 
     def estimate_start_index(self, i, traj, w_min, beta, i_min=1000, n_test=10):
         """
@@ -691,27 +720,35 @@ class CSR(PhysProc):
         step (int): Step size for applying the CSR kick to the beam (ParticleArray). Default is 1 [in Navigator.unit_step].
         sigma_min (float): Minimal sigma used in Gaussian filtering. Default is 1.e-4.
         traj_step (float): Trajectory step, or integration step for CSR-wake calculation. Default is 0.0002 [m].
-        apply_step (float): Step size for calculating the CSR kick. Default is 0.0005 [m].
+        apply_step (float): Spacing of kernel evaluations within a kick, in metres.
+            Zero samples every trajectory point. Default is 0.0005.
 
-        x_qbin (float): length or charge binning; 0... 1 = length...charge. Default is 0.
+        charge_binning_fraction (float): Blend between length and charge binning,
+            from 0 (equal longitudinal widths) to 1 (approximately equal bin
+            charges). Intermediate values mix normalized length and cumulative
+            charge coordinates. Default is 0.
         n_bin (int): Number of bins used for binning. Default is 100.
         m_bin (int): Multiple binning factor with shifted bins. Default is 5.
 
         ip_method (int): Method for smoothing (0: rectangular, 1: triangular, 2: Gaussian). Default is 2 (Gaussian).
-        sp (float): Smoothing parameter for the Gaussian method. Default is 0.5.
-        step_unit (int): Step unit for the CSR kick. If positive, `step` is multiplied by `step_unit`. Default is 0.
+        sp (float): Gaussian RMS width divided by the full bin width, subject to
+            sigma_min. Nonpositive values use 0.5. Default is 0.5.
+        mesh_step_quantum (float): Spacing increment for the longitudinal density
+            and wake mesh, in metres. If positive, replace the automatically
+            estimated spacing h by u * max(1, round(h / u)), where u is this
+            value, and align the mesh bounds to the resulting spacing. For
+            example, u=2e-6 rounds h=5.3e-6 to 6e-6 m. Nonpositive values keep
+            automatic spacing. This does not set the trajectory or kick step.
+            Default is 0.
 
-        energy (float or None): The beam energy in [GeV]. If None, assumes `beta = 1` and the trajectory is calculated without the Runge-Kutta method.
+        energy (float or None): Reference energy in GeV, required for an RK
+            trajectory. CSR kicks always use the finite energy p_array.E.
 
         z_csr_start (float): Position of the start element in the trajectory in [m]. Default is 0.
         z0 (float): Position in the navigator for the starting point in the track. Default is 0.
 
         end_poles (bool): If True, magnetic field configuration will be applied (1/4, -3/4, 1, ...). Default is False.
         rk_traj (bool): If True, the trajectory of the reference particle is calculated using the Runge-Kutta method. Default is False.
-
-        debug (bool): If True, enables debugging output. Default is False.
-        filter_order (int): The order of the filter for CSR calculations. Default is 10.
-        n_mesh (int): Number of mesh points for the CSR wakefield calculations. Default is 345.
 
         pict_debug (bool): If True, the trajectory of the reference particle and CSR wakes will be saved for each step in the working folder. Default is False.
 
@@ -720,22 +757,30 @@ class CSR(PhysProc):
         k0_fin_anf (K0_fin_anf): An instance of the K0_fin_anf class for further CSR-related calculations.
     """
 
+    _renamed_parameters = {"x_qbin": "charge_binning_fraction", "step_unit": "mesh_step_quantum"}
+
     def __init__(self, **kw):
+        removed = sorted({"filter_order", "n_mesh", "debug"}.intersection(kw))
+        if removed:
+            raise TypeError("Unused CSR parameters have been removed: " + ", ".join(removed))
+        for old, new in self._renamed_parameters.items():
+            if old in kw:
+                raise TypeError(f"CSR parameter {old!r} was renamed to {new!r}; use the new name")
         PhysProc.__init__(self)
         # binning parameters
-        self.x_qbin = kw.get("x_qbin", 0) # length or charge binning; 0... 1 = length...charge
+        self.charge_binning_fraction = kw.get("charge_binning_fraction", 0)
         self.n_bin = kw.get("n_bin", 100) # number of bins
         self.m_bin = kw.get("m_bin", 5)   # multiple binning(with shifted bins)
 
         # smoothing
         self.ip_method = kw.get("ip_method", 2)     # = 0 / 1 / 2 for rectangular / triangular / gauss
-        self.sp = kw.get("sp", 0.5)                 # ? parameter for gauss
+        self.sp = kw.get("sp", 0.5)                 # Gaussian RMS / bin width
         self.sigma_min = kw.get("sigma_min", 1.e-4) # minimal sigma, if ip_method == 2
-        self.step_unit = kw.get("step_unit", 0)     # if positive --> step=integer * step_unit
+        self.mesh_step_quantum = kw.get("mesh_step_quantum", 0)
 
         # trajectory
         self.traj_step = kw.get("traj_step", 0.0002)  # [m] step of the trajectory
-        self.energy = kw.get("energy", None)          # [GeV], if None, beta = 1 and calculation of the trajectory with RK is not possible
+        self.energy = kw.get("energy", None)          # [GeV], required for RK trajectory
 
         # CSR kick
         self.apply_step = kw.get("apply_step", 0.0005) # [m] step of the calculation CSR kick: csr_kick += csr(apply_step)
@@ -748,18 +793,19 @@ class CSR(PhysProc):
         self.end_poles = kw.get("end_poles", False) # if True magnetic field configuration 1/4, -3/4, 1, ...
         self.rk_traj = kw.get("rk_traj", False)     # calculate trajectory of the reference particle with RK method
 
-        self.debug = kw.get("debug", False)
-        # another filter
-        self.filter_order = kw.get("filter_order", 10)
-        self.n_mesh = kw.get("n_mesh", 345)
-
         # if True trajectory of the reference particle will be produced
         # and CSR wakes will be saved in the working folder on each step
         self.pict_debug = kw.get("pict_debug", False)
 
-        self.sub_bin = SubBinning(x_qbin=self.x_qbin, n_bin=self.n_bin, m_bin=self.m_bin)
+        self.sub_bin = SubBinning(charge_binning_fraction=self.charge_binning_fraction, n_bin=self.n_bin, m_bin=self.m_bin)
         self.bin_smoth = Smoothing()
         self.k0_fin_anf = K0_fin_anf()
+
+    def __setattr__(self, name, value):
+        replacement = self._renamed_parameters.get(name)
+        if replacement is not None:
+            raise AttributeError(f"CSR parameter {name!r} was renamed to {replacement!r}; use the new name")
+        super().__setattr__(name, value)
 
     def K0_inf_anf(self, i, traj, wmin):
         """
@@ -798,15 +844,7 @@ class CSR(PhysProc):
               traj[5, ra]*traj[5, i] -
               traj[6, ra]*traj[6, i])) / R[ra]
 
-        # integrated kernel: KS=int_s^0{K(u)*du}=int_0^{-s}{K(-u)*du}
-        if np.shape(K)[0] > 1:
-            a = np.append(0.5*(K[0:-1] + K[1:])*np.diff(s), 0.5*K[-1]*s[-1])
-            KS = np.cumsum(a[::-1])[::-1]
-            #KS = np.fliplr(np.cumsum(np.fliplr([0.5*(K[1:-1] + K[2:])*np.diff(s), 0.5*K[-1]*s[-1]])))
-        else:
-            KS = 0.5*K[-1]*s[-1]
-
-        return w, KS
+        return w, self.k0_fin_anf.integrate_kernel_np(K, s)
 
     def K0_fin_inf(self, i, traj, w_range, gamma):
         """
@@ -841,7 +879,7 @@ class CSR(PhysProc):
         s = winf + gamma*(gamma*(w_range - winf)-beta*np.sqrt(g2*(w_range-winf)**2+a2))
         R = (w_range-s)/beta
 
-        if a2/R[1]**2 > 1e-7:
+        if a2/R[0]**2 > 1e-7:
             KS = (beta*(1. - np.dot(ev1, evo))*np.log(R[0]/R) - beta*np.dot(uup, evo)*(np.arctan((s[0] - winf)/a) - np.arctan((s-winf)/a))
                   - (b2*np.dot(ev1, evo) - 1)*np.log((winf - s + R)/(winf-s[0] + R[0]))
                   + g2i*np.log(w_range[0]/w_range))
@@ -870,11 +908,11 @@ class CSR(PhysProc):
         aup = -Rv1 + winfms1*ev1
         a2 = np.dot(aup, aup)
         a = np.sqrt(a2)
-        uup = aup/a
         winf = s1 + winfms1
 
         Nvalid = np.where(winf < w_range)[0]
         if len(Nvalid) > 0:
+            uup = aup/a
             Nvalid = Nvalid[0]
             w = w_range[Nvalid:]
             s = (winf+w)/2. + a2/2./(winf-w)
@@ -896,6 +934,8 @@ class CSR(PhysProc):
         :return:
         """
 
+        if i == 0:
+            return np.zeros(int(NdW[0]) + 1)
         if gamma is not None:
             L_fin = True
         else:
@@ -907,18 +947,14 @@ class CSR(PhysProc):
         else:
             w, KS = self.K0_inf_anf(i, traj, w_range[0])
 
-        try:
-            KS1 = KS[0]
-        except IndexError:
-            KS = [KS]
-            KS1 = KS[0]
-
-        # w, idx = np.unique(w, return_index=True)
-        # KS = KS[idx]
-        # sort and unique takes time, but is required to avoid numerical trouble
-
-        # Use w_min instead of unique and w[0]
-        w_min = np.min(w)
+        # Cancellation in s + beta*R can make the retarded grid repeat or
+        # decrease. Interpolation requires a strictly increasing grid.
+        KS = np.atleast_1d(KS)
+        if np.any(w[1:] <= w[:-1]):
+            w, indices = np.unique(w, return_index=True)
+            KS = KS[indices]
+        KS1 = KS[0]
+        w_min = w[0]
         if w_range[0] < w_min:
             m = np.where(w_range < w_min)[0][-1]
             if L_fin:
@@ -932,24 +968,62 @@ class CSR(PhysProc):
         else:
             KS = np.interp(w_range, w, KS)
         four_pi_eps0 = 1./(1e-7*speed_of_light**2)
-        K1 = np.diff(np.diff(KS, append=0), append=0) / NdW[1] / four_pi_eps0
+        K1 = np.diff(KS, n=2, append=[0., 0.]) / NdW[1] / four_pi_eps0
 
         return K1
 
+    def _undulator_trajectory(self, elem):
+        """Sample a field orbit to the local Cartesian exit plane Z=elem.l."""
+        from scipy.interpolate import CubicHermiteSpline
+
+        field = elem.element.get_csr_mag_field(self.energy, use_end_poles=self.end_poles)
+        count = max(1, int(np.ceil(elem.l / self.traj_step)))
+        tracked, paths = rk_track_in_field(np.zeros((6, 1)), s_stop=elem.l, N=count + 1,
+                                           energy=self.energy, mag_field=field, return_path=True)
+        tracked = tracked.reshape(-1, 9)
+        positions = tracked[:, [0, 2, 4]]
+        tangents = np.column_stack((tracked[:, 1], tracked[:, 3], np.ones(count + 1)))
+        tangents /= np.linalg.norm(tangents, axis=1)[:, None]
+        path = paths[:, 0]
+        count = max(1, int(np.ceil(path[-1] / self.traj_step)))
+        arc = np.linspace(0., path[-1], count + 1)
+        # Positions and their derivatives describe one smooth curve. Linear
+        # interpolation would introduce chord errors into the retarded kernel.
+        curve = CubicHermiteSpline(path, positions, tangents, axis=0)
+        positions = curve(arc)
+        tangents = curve(arc, 1)
+        tangents /= np.linalg.norm(tangents, axis=1)[:, None]
+        return arc, positions, tangents, positions[:, 2]
+
+    def _lattice_to_trajectory_s(self, lattice_s):
+        """Convert distance from the CSR entrance to physical orbit arc length."""
+        return np.interp(lattice_s, self._trajectory_lattice_s, self.csr_traj[0])
+
     def prepare(self, lat):
         """
-        Calculates the trajectory in rectangular coordinates and determines the starting point for CSR calculations.
+        Build the reference orbit used by the CSR kernel in one Cartesian frame.
+
+        The origin and +Z tangent are at the CSR entrance. X/Y are the initial
+        horizontal/vertical axes; subsequent elements use transported local
+        axes. Positive untilted bend angles turn towards -X. Row 0 is physical
+        arc length in metres, not Cartesian Z or Navigator lattice distance.
+        The latter differ inside undulators and are mapped separately.
 
         Args:
             lat (MagneticLattice): The magnetic lattice for which the calculations are performed.
 
         Returns:
             ndarray: The CSR trajectory with the following components:
-                - `traj[0, :]`: Longitudinal coordinates.
+                - `traj[0, :]`: Physical arc length from the CSR entrance.
                 - `traj[1, :]`, `traj[2, :]`, `traj[3, :]`: Rectangular coordinates.
                 - `traj[4, :]`, `traj[5, :]`, `traj[6, :]`: Tangential unit vectors.
         """
         self.check_step()
+        _validate_binning(self.charge_binning_fraction, self.n_bin, self.m_bin)
+        if not np.isfinite(self.traj_step) or self.traj_step <= 0:
+            raise CSRConfigurationError("traj_step must be positive and finite")
+        if not np.isfinite(self.apply_step) or self.apply_step < 0:
+            raise CSRConfigurationError("apply_step must be nonnegative and finite")
 
         # if pict_debug = True import matplotlib
         if self.pict_debug:
@@ -958,112 +1032,84 @@ class CSR(PhysProc):
             self.total_wake = 0
 
 
-        self.z_csr_start = sum([p.l for p in lat.sequence[:self.indx0]])
-        p = Particle()
-        beta = 1. if self.energy is None else np.sqrt(1. - 1./(self.energy/m_e_GeV)**2)
-        self.csr_traj = np.transpose([[0, p.x, p.y, p.s, p.px, p.py, 1.]])
-        if Undulator in [elem.__class__ for elem in lat.sequence[self.indx0:self.indx1+1]] and not self.rk_traj:
+        self.z_csr_start = sum(p.l for p in lat.sequence[:self.indx0])
+        # Navigator stops at the entrance of indx1. Preserve the historical
+        # inclusive range for direct prepare() calls that only set indices.
+        stop = self.indx1 if self.s_stop is not None else self.indx1 + 1
+        elements = lat.sequence[self.indx0:stop]
+        if any(isinstance(elem, Undulator) for elem in elements) and not self.rk_traj:
             self.rk_traj = True
             logger.warning("CSR: Undulator element is in CSR section --> rk_traj = True")
+        if self.rk_traj and (self.energy is None or not np.isfinite(self.energy)
+                             or self.energy <= m_e_GeV):
+            raise CSRConfigurationError("RK trajectory requires CSR.energy above the electron rest energy")
 
-        if self.energy is None and self.rk_traj:
-            raise CSRConfigurationError(
-                "RK trajectory calc set but CSR.energy left unset."
-            )
-
-        for elem in lat.sequence[self.indx0:self.indx1+1]:
-
+        entrance = np.array([0., 0., 0., 0., 0., 0., 1.])
+        segments = [entrance[:, None]]
+        lattice_samples = [np.array([0.])]
+        lattice_s = 0.
+        trajectory_frame = np.eye(3)
+        for elem in elements:
+            if not np.isfinite(elem.l) or elem.l < 0:
+                raise CSRConfigurationError("CSR element lengths must be nonnegative and finite")
             if elem.l == 0:
                 continue
-            delta_s = elem.l
-            step = self.traj_step
-            if elem.__class__ in [Bend, RBend, SBend] and not self.rk_traj:
-                if elem.angle != 0:
-                    R = -elem.l/elem.angle
-                else:
-                    R = 0
-                Rx = R * np.cos(elem.tilt)
-                Ry = R * np.sin(elem.tilt)
-                #B = energy*1e9*beta/(R*speed_of_light)
-                R_vect = [-Ry, Rx, 0]
-                self.csr_traj = arcline(self.csr_traj, delta_s, step, R_vect)
-
-            elif elem.__class__ in [Bend, RBend, SBend, XYQuadrupole, Undulator] and self.energy is not None and self.rk_traj:
-                """
-                rk_track_in_field accepts initial conditions (initial coordinates) in the ParticleArray.rparticles format
-                from another hand the csr module use trajectory in another format (see csr.py)
-                """
-
-                if elem.l < 1e-10:
-                    continue
-                delta_z = delta_s
-                if elem.__class__ is XYQuadrupole:
-                    hx = elem.k1 * elem.x_offs
-                    hy = -elem.k1 * elem.y_offs
-                    By = self.energy * 1e9 * beta * hx / speed_of_light
-                    Bx = -self.energy * 1e9 * beta * hy / speed_of_light
-                    def mag_field(x, y, z): return (Bx, By, 0)
-
-                elif elem.__class__ == Undulator:
-                    print("ENERGY = ",self.energy)
-                    gamma = self.energy/m_e_GeV
-                    delta_z = elem.lperiod * elem.nperiods
-                    # delta_s += 0.5* delta_z / (gamma ) ** 2 * (1 + 0.5 * (elem.Kx ) ** 2)
-
-                    delta_s = delta_z * (1 + 0.25*(elem.Kx/gamma) ** 2)
-
-                    mag_field = elem.element.get_csr_mag_field(self.energy, use_end_poles=self.end_poles)
-
-                else:
-                    delta_z = delta_s * np.sin(elem.angle) / elem.angle if elem.angle != 0 else delta_s
-                    mag_field = elem.element.create_runge_kutta_main_params(self.energy).mag_field
-
-                sre0 = self.csr_traj[:, -1]
-                N = int(max(1, np.round(delta_s / step)))
-                SRE2 = np.zeros((7, N))
-
-                rparticle0 = np.array([[self.csr_traj[1, -1]], [self.csr_traj[4, -1] / self.csr_traj[6, -1]],
-                                       [self.csr_traj[2, -1]], [self.csr_traj[5, -1] / self.csr_traj[6, -1]], [0], [0]])
-                traj = rk_track_in_field(rparticle0, s_stop=delta_z, N=N + 1, energy=self.energy, mag_field=mag_field,
-                                         s_start=0)
-
-                x = traj[0::9].flatten()
-                y = traj[2::9].flatten()
-                xp = traj[1::9].flatten()
-                yp = traj[3::9].flatten()
-                z = traj[4::9].flatten()
-                xp2 = xp * xp
-                yp2 = yp * yp
-                zp = np.sqrt(1./(1. + xp2 + yp2))
-
-                s = cumulative_trapezoid(np.sqrt(1. + xp2 + yp2), z, initial=0)
-                if elem.__class__ == Undulator:
-                    delta_s = s[-1]
-
-                dS = float(delta_s) / N
-
-                s_unif = np.arange(0, N + 1) * dS
-
-                z_s = np.interp(s_unif, s, z)
-
-                x = np.interp(z_s, z, x)
-                y = np.interp(z_s, z, y)
-                zp_s = np.interp(z_s, z, zp)
-
-                xp = np.interp(z_s, z, xp*zp)
-                yp = np.interp(z_s, z, yp*zp)
-
-                SRE2[0, :] = sre0[0] + s_unif[1:]
-                SRE2[1, :] = x[1:]
-                SRE2[2, :] = y[1:]
-                SRE2[3, :] = sre0[3] + z_s[1:]
-                SRE2[4, :] = xp[1:]
-                SRE2[5, :] = yp[1:]
-                SRE2[6, :] = zp_s[1:]
-                self.csr_traj = np.append(self.csr_traj, SRE2, axis=1)
+            count = max(1, int(np.round(elem.l / self.traj_step)))
+            arc = np.linspace(0., elem.l, count + 1)
+            local_lattice_s = arc
+            exit_frame = np.eye(3)
+            if isinstance(elem, Undulator):
+                arc, positions, tangents, local_lattice_s = self._undulator_trajectory(elem)
+                # Parallel transport the transverse axes without imposing a
+                # rotation about the tangent (the same Bishop convention as RK).
+                for direction in tangents[1:]:
+                    axis = np.cross(exit_frame[:, 2], direction)
+                    cosine = np.dot(exit_frame[:, 2], direction)
+                    cross = np.array([[0., -axis[2], axis[1]],
+                                      [axis[2], 0., -axis[0]],
+                                      [-axis[1], axis[0], 0.]])
+                    exit_frame = (np.eye(3) + cross + cross @ cross / (1. + cosine)) @ exit_frame
+            elif self.rk_traj and hasattr(elem.element, "get_mag_field"):
+                # Fields are evaluated in this element's entrance frame. Arc
+                # integration reaches exactly elem.l, independent of bend angle.
+                field = elem.element.get_mag_field(self.energy)
+                positions, frames = _rk_reference(arc, self.traj_step, self.energy, field,
+                                                  require_forward_z=False)
+                tangents = frames[:, :, 2]
+                exit_frame = frames[-1]
+            elif isinstance(elem, XYQuadrupole):
+                positions, frames = elem.element._reference_geometry(arc)
+                tangents = frames[:, :, 2]
+                exit_frame = frames[-1]
             else:
-                R_vect = [0, 0, 0.]
-                self.csr_traj = arcline(self.csr_traj, delta_s, step, R_vect)
+                radius_vector = np.zeros(3)
+                if isinstance(elem, (Bend, RBend, SBend)) and elem.angle != 0:
+                    radius = -elem.l / elem.angle
+                    radius_vector = radius * np.array([-np.sin(elem.tilt), np.cos(elem.tilt), 0.])
+                    axis = radius_vector / np.linalg.norm(radius_vector)
+                    cross = np.array([[0., -axis[2], axis[1]],
+                                      [axis[2], 0., -axis[0]],
+                                      [-axis[1], axis[0], 0.]])
+                    angle = abs(elem.angle)
+                    exit_frame = np.eye(3) + np.sin(angle) * cross + 2 * np.sin(angle / 2)**2 * (cross @ cross)
+                local = arcline(np.array([[0., 0., 0., 0., 0., 0., 1.]]).T,
+                                elem.l, self.traj_step, radius_vector)
+                arc, positions, tangents = local[0], local[1:4].T, local[4:7].T
+                local_lattice_s = arc
+
+            xyz = entrance[1:4, None] + trajectory_frame @ positions.T
+            directions = trajectory_frame @ tangents.T
+            directions /= np.linalg.norm(directions, axis=0)
+            segment = np.vstack((entrance[0] + arc, xyz, directions))
+            segments.append(segment[:, 1:])
+            lattice_samples.append(lattice_s + local_lattice_s[1:])
+            lattice_s += elem.l
+            entrance = segment[:, -1]
+            trajectory_frame = trajectory_frame @ exit_frame
+        self.csr_traj = np.column_stack(segments)
+        # Same samples as csr_traj, but measured in Navigator lattice distance.
+        self._trajectory_lattice_s = np.concatenate(lattice_samples)
+
         # plot trajectory of the refernece particle
         if self.pict_debug:
             fig = self.plt.figure(figsize=(10, 8))
@@ -1085,61 +1131,56 @@ class CSR(PhysProc):
             # np.savetxt("trajectory_cos.txt", self.csr_traj)
         return self.csr_traj
 
-    def apply(self, p_array, delta_s):
-        import matplotlib.pyplot as plt
-        if delta_s < self.traj_step:
-            logger.debug("CSR delta_s < self.traj_step")
+    def apply(self, p_array: ParticleArray, delta_s: float) -> None:
+        """Apply the longitudinal wake integrated over a Navigator step of delta_s metres."""
+        if p_array.n == 0 or delta_s == 0:
             return
-        s_cur = self.z0 - self.z_csr_start
-        z = -p_array.tau()
+        if not np.isfinite(delta_s) or delta_s < 0:
+            raise CSRConfigurationError("CSR kick length must be nonnegative and finite")
+        if not np.isfinite(p_array.E) or p_array.E <= m_e_GeV:
+            raise CSRConfigurationError("CSR requires a beam energy above the electron rest energy")
+        lattice_s = self.z0 - self.z_csr_start
+        s_prev, s_cur = self._lattice_to_trajectory_s([lattice_s - delta_s, lattice_s])
+        path_length = s_cur - s_prev
+        # At the observation time the source has moved beta*R since emission.
+        # The kernel uses the spatial separation w = s_source - s_observer + beta*R.
+        beta = p_array.p0c / p_array.E
+        z = -beta * p_array.tau()
 
         ind_z_sort = np.argsort(z)
-        #SBINB, NBIN = subbin_bound(p_array.q_array, z[ind_z_sort], self.x_qbin, self.n_bin, self.m_bin)
-        #B_params = [self.x_qbin, self.n_bin, self.m_bin, self.ip_method, self.sp, self.sigma_min]
-        #s1, s2, Ns, lam_ds = Q2EQUI(p_array.q_array[ind_z_sort], B_params, SBINB, NBIN)
-        SBINB, NBIN = self.sub_bin.subbin_bound(p_array.q_array, z[ind_z_sort], self.x_qbin, self.n_bin, self.m_bin)
+        z_sort = z[ind_z_sort]
+        q_sort = p_array.q_array[ind_z_sort]
+        SBINB, NBIN = self.sub_bin.subbin_bound(q_sort, z_sort, self.charge_binning_fraction, self.n_bin, self.m_bin)
 
-        B_params = [self.x_qbin, self.n_bin, self.m_bin, self.ip_method, self.sp, self.sigma_min]
-        s1, s2, Ns, lam_ds = self.bin_smoth.Q2EQUI(p_array.q_array[ind_z_sort], B_params, SBINB, NBIN)
+        B_params = [self.charge_binning_fraction, self.n_bin, self.m_bin,
+                    self.ip_method, self.sp, self.sigma_min, self.mesh_step_quantum]
+        s1, s2, Ns, lam_ds = self.bin_smoth.Q2EQUI(q_sort, B_params, SBINB, NBIN)
 
         st = (s2 - s1) / Ns
-        sa = s1 + st / 2.
         Ndw = [Ns - 1, st]
 
-        #print(Ndw, z[ind_z_sort][-1] - z[ind_z_sort][0], len(lam_ds), z[ind_z_sort].max() - z[ind_z_sort].min(), s1, s2)
-        #plt.plot(lam_ds)
-        #plt.show()
         s_array = self.csr_traj[0, :]
         indx = (np.abs(s_array - s_cur)).argmin()
-        indx_prev = (np.abs(s_array - (s_cur - delta_s))).argmin()
+        indx_prev = (np.abs(s_array - s_prev)).argmin()
         gamma = p_array.E/m_e_GeV
         h = max(1., self.apply_step/self.traj_step)
 
         itr_ra = np.unique(-np.round(np.arange(-indx, -indx_prev, h))).astype(int)
-        #print(s1, s2, Ns, Ndw, itr_ra)
+        if len(itr_ra) == 0:
+            # A navigator step can be shorter than the trajectory spacing.
+            # Still integrate its full length using the nearest kernel sample.
+            itr_ra = np.array([indx])
         K1 = 0
         for it in itr_ra:
             K1 += self.CSR_K1(it, self.csr_traj, Ndw, gamma=gamma)
-            #plt.plot(np.linspace(s1, s2, num=int(Ns)), K1*st)
-            #plt.show()
-
-
-        #x = np.arange(Ndw[0] + 1) * Ndw[1]
-        #xp = np.arange(self.kernel_Ndw[0] + 1) * self.kernel_Ndw[1]
-        #for it in itr_ra:
-        #    fp = self.kernels[it]
-        #    #print(len(fp), len(xp), self.kernel_Ndw)
-        #    K1 = np.interp(x, xp, fp)
-        #    K1 += K1 #self.CSR_K1(it, self.csr_traj, Ndw, gamma=gamma)
         K1 /= len(itr_ra)
 
-        lam_K1 = csr_convolution(lam_ds, K1[::-1]) / st * delta_s
+        lam_K1 = csr_convolution(lam_ds, K1[::-1]) / st * path_length
 
-        z_sort = z[ind_z_sort]
-        dE = np.interp(z_sort*(1./st)+(0. - sa/st), np.arange(len(lam_K1)), lam_K1)
-
-        pc_ref = np.sqrt(p_array.E ** 2 / m_e_GeV ** 2 - 1) * m_e_GeV
-        delta_p = dE * 1e-9 / pc_ref
+        # All three deposition shapes sample at s1 + j*st. The zero-lag
+        # kernel coefficient is K1[-1], so the convolution has the same origin.
+        dE = np.interp((z_sort - s1) / st, np.arange(len(lam_K1)), lam_K1)
+        delta_p = dE * 1e-9 / p_array.p0c
         p_array.rparticles[5][ind_z_sort] += delta_p
 
         if self.pict_debug:
@@ -1156,7 +1197,7 @@ class CSR(PhysProc):
         #     np.savetxt("total_wake_test.txt", data)
 
     def calcualte_csr_wakes(self):
-        #B_params = [self.x_qbin, self.n_bin, self.m_bin, self.ip_method, self.sp, self.sigma_min]
+        #B_params = [self.charge_binning_fraction, self.n_bin, self.m_bin, self.ip_method, self.sp, self.sigma_min]
         #s1, s2, Ns = self.bin_smoth.Q2EQUI_modified(B_params, SBINB)
         #st = (s2 - s1) / Ns
         #Ndw = [Ns - 1, st]
@@ -1197,7 +1238,7 @@ class CSR(PhysProc):
         # plt.ylabel("dE, keV/m")
 
         # CSR wake in keV - amplitude changes with step
-        ax2.plot(np.linspace(s1, s1 + st * len(lam_K1), len(lam_K1)) * 1000, lam_K1 *1e-3)
+        ax2.plot((s1 + st * np.arange(len(lam_K1))) * 1000, lam_K1 *1e-3)
         self.plt.setp(ax2.get_xticklabels(), visible=False)
         self.plt.ylim((-50, 50))
         self.plt.ylabel("Wake [keV]")
@@ -1214,7 +1255,8 @@ class CSR(PhysProc):
 
         ax3 = self.plt.subplot(313, sharex=ax2)
         self.B = s_to_cur(p_array.tau(), sigma=np.std(p_array.tau())*0.05, q0=np.sum(p_array.q_array), v=speed_of_light)
-        ax3.plot(-self.B[:, 0]*1000, self.B[:, 1], lw=2)
+        beta = p_array.p0c / p_array.E
+        ax3.plot(-beta * self.B[:, 0] * 1000, self.B[:, 1], lw=2)
         ax3.set_ylabel("I [A]")
         ax3.set_xlabel("s [mm]")
         self.plt.subplots_adjust(hspace=0.2)
@@ -1233,7 +1275,7 @@ class CSR(PhysProc):
 
 
 class SaferCSR(CSR):
-    """Run the CSR model but with checks on the sigma_min and the Derbenev criterion
+    r"""Run the CSR model but with checks on the sigma_min and the Derbenev criterion
     at every step.  All options applicable to CSR are also applicable to SaferCSR
     instances.
 
@@ -1256,9 +1298,10 @@ class SaferCSR(CSR):
     def __init__(self,
                  derbenev_criterion=0.5,
                  sigma_min_factor=9.9,
-                 apply_kick=True
+                 apply_kick=True,
+                 **kw
                  ):
-        super().__init__()
+        super().__init__(**kw)
         self.derbenev_criterion = derbenev_criterion
         # If bunch become shorter than sigma_min_factor*sigma_min, raise a warning.
         self.sigma_min_factor = sigma_min_factor
@@ -1268,9 +1311,9 @@ class SaferCSR(CSR):
     def query_bunch_length(self, bunch_length):
         minimum_permissable_bunch_length = self.sigma_min_factor * self.sigma_min
         if bunch_length < minimum_permissable_bunch_length:
+            ratio = bunch_length / self.sigma_min
             bunch_length = round(bunch_length*1e6, 6)
             sigma_min = round(self.sigma_min*1e6, 6)
-            ratio = bunch_length / sigma_min
             logger.warning(
                 f"Bunch is too small relative to sigma_min at s={self.z0}m: "
                 f" bunch_length = {bunch_length}um;"
@@ -1285,20 +1328,24 @@ class SaferCSR(CSR):
 
     def query_derbenev_criterion(self, bunch_x, bunch_y, bunch_length):
         s = self.csr_traj[0]
-        csr_traj_index = np.searchsorted(s, self.z0)
+        if len(s) < 2:
+            return
+        csr_traj_index = np.clip(np.searchsorted(s, self._lattice_to_trajectory_s(self.z0 - self.z_csr_start)), 1, len(s) - 1)
 
         # The points and tangents before and after the step takes place
         # pre_step = self.csr_traj[..., csr_traj_index-1][1:4]
         # post_step = self.csr_traj[..., csr_traj_index][1:4]
         tangent_pre_step = self.csr_traj[..., csr_traj_index-1][4:]
         tangent_post_step = self.csr_traj[..., csr_traj_index][4:]
+        tangent_pre_step = tangent_pre_step / np.linalg.norm(tangent_pre_step)
+        tangent_post_step = tangent_post_step / np.linalg.norm(tangent_post_step)
 
-        if np.isclose(tangent_pre_step, tangent_post_step).all():
-            # In a non-bending element I guess (e.g. a drift)
+        angle = np.arctan2(np.linalg.norm(np.cross(tangent_pre_step, tangent_post_step)),
+                           np.dot(tangent_post_step, tangent_pre_step))
+        if angle == 0:
             return
 
-        angle = np.arccos(np.dot(tangent_post_step, tangent_pre_step))
-        bending_radius = self.traj_step / angle
+        bending_radius = (s[csr_traj_index] - s[csr_traj_index-1]) / angle
 
         # Get index of coordinate that changes the most and basically just assume
         # we're bending in that plane.
@@ -1324,7 +1371,11 @@ class SaferCSR(CSR):
             )
 
     def apply(self, parray, ds):
-        bunch_length = parray.tau().std()
+        if parray.n == 0:
+            return
+        if not np.isfinite(parray.E) or parray.E <= m_e_GeV:
+            raise CSRConfigurationError("CSR requires a beam energy above the electron rest energy")
+        bunch_length = (parray.p0c / parray.E) * parray.tau().std()
         bunch_x = parray.x().std()
         bunch_y = parray.y().std()
 

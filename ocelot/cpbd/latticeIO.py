@@ -1,11 +1,6 @@
 import inspect
 from numbers import Number
 
-import numpy as np
-
-from ocelot.cpbd.beam import Beam, Twiss
-from ocelot.cpbd.elements import *
-
 
 class LatticeIO:
     """
@@ -13,16 +8,26 @@ class LatticeIO:
     """
 
     @staticmethod
-    def save_lattice(lattice, tws0=None, file_name="lattice.py", remove_rep_drifts=True, power_supply=False):
+    def save_lattice(lattice, twiss0=None, file_name="lattice.py", remove_rep_drifts=True, power_supply=False,
+                     **kwargs):
         """
-        saves lattice as python input file
-        file_name - name of the file
-        remove_rep_drifts - if True, remove the drifts with the same lengths from the lattice drifts definition
+        Save a lattice as a Python input file.
+
+        Args:
+            lattice (MagneticLattice): Input lattice.
+            twiss0 (Twiss, optional): Initial Twiss parameters to write at the beginning of the file.
+                The output variable is named ``twiss0``. The old keyword ``tws0`` is still accepted
+                through ``kwargs`` for backward compatibility. Passing both names raises a `ValueError`.
+            file_name (str): Name of the file to write.
+            remove_rep_drifts (bool): If ``True``, remove repeated drifts from the lattice drift definitions.
+            power_supply (bool): If ``True``, write power supply IDs into the file.
         """
+        twiss0 = LatticeIO._resolve_twiss0_alias(twiss0, kwargs, "save_lattice")
+
         if remove_rep_drifts:
             lattice.rem_drifts()
 
-        lines = LatticeIO.lat2input(lattice, tws0=tws0)
+        lines = LatticeIO.lat2input(lattice, twiss0=twiss0)
 
         if power_supply:
             lines = LatticeIO._write_power_supply_id(lattice, lines=lines)
@@ -67,18 +72,28 @@ class LatticeIO:
         return lines
 
     @staticmethod
-    def lat2input(lattice, tws0=None):
+    def lat2input(lattice, twiss0=None, **kwargs):
         """
         Generates a string, in a python readable format, that contains the lattice to store it in a python file.
         :param lattice: Input lattice
+        :param twiss0: Initial Twiss parameters. The output variable is named ``twiss0``.
+            The old keyword ``tws0`` is still accepted through ``kwargs`` for backward compatibility.
+            Passing both names raises a `ValueError`.
         :return: A string that contains the lattice in a python readable format
         """
-        lines = ['from ocelot import * \n']
+        twiss0 = LatticeIO._resolve_twiss0_alias(twiss0, kwargs, "lat2input")
+
+        include_twiss = False
+        if twiss0 is not None:
+            from ocelot.cpbd.beam.core import Twiss
+            include_twiss = isinstance(twiss0, Twiss)
+
+        lines = LatticeIO._import_lines(lattice, include_twiss=include_twiss)
 
         # prepare initial Twiss parameters
-        if tws0 is not None and isinstance(tws0, Twiss):
+        if include_twiss:
             lines.append('\n#Initial Twiss parameters\n')
-            lines.extend(LatticeIO.twiss2input(tws0))
+            lines.extend(LatticeIO.twiss2input(twiss0))
 
         # prepare elements list
         lines.append('\n')
@@ -93,22 +108,77 @@ class LatticeIO:
         return lines
 
     @staticmethod
+    def _import_lines(lattice, include_twiss=False):
+        """
+        Return explicit imports needed by the generated lattice file.
+
+        The generated file should not use ``from ocelot import *`` because that
+        forces the full legacy facade to load. Known Ocelot element wrappers are
+        imported from ``ocelot.cpbd.elements``; custom element classes are
+        imported from their defining module when possible.
+        """
+        from ocelot.cpbd import elements as public_elements
+
+        native_names = set()
+        custom_imports = set()
+        for element in LatticeIO._unique_sequence_elements(lattice.sequence):
+            cls = type(element)
+            name = cls.__name__
+            if name in public_elements.__all__ and cls is getattr(public_elements, name):
+                native_names.add(name)
+            elif cls.__module__ != '__main__':
+                custom_imports.add((cls.__module__, name))
+
+        lines = []
+        known_elements = [name for name in public_elements.__all__ if name in native_names]
+        if known_elements:
+            lines.append('from ocelot.cpbd.elements import ' + ', '.join(known_elements) + '\n')
+        for module_name, class_name in sorted(custom_imports):
+            lines.append(f'from {module_name} import {class_name}\n')
+
+        if include_twiss:
+            lines.append('from ocelot.cpbd.beam import Twiss\n')
+
+        return lines
+
+    @staticmethod
+    def _resolve_twiss0_alias(twiss0, kwargs, function_name):
+        if "tws0" in kwargs:
+            legacy_twiss0 = kwargs.pop("tws0")
+            if twiss0 is not None:
+                raise ValueError(f"{function_name} accepts either twiss0 or legacy tws0, not both.")
+            twiss0 = legacy_twiss0
+
+        if kwargs:
+            name = next(iter(kwargs))
+            raise TypeError(f"{function_name}() got an unexpected keyword argument '{name}'")
+
+        return twiss0
+
+    @staticmethod
     def twiss2input(twiss):
         """
-        Generates a string, in a python readable format, that contains the Twiss parameter to store it in a python file.
+        Generates Python input lines for Twiss parameters.
+
+        The output variable is named ``twiss0``.
+
         :param twiss: Input twiss
         :return: A string that contains Twiss parameter in a python readable format
         """
+        from ocelot.cpbd.beam.core import Twiss
+
         lines = []
         tws_ref = Twiss()
-        lines.append('tws0 = Twiss()\n')
+        lines.append('twiss0 = Twiss()\n')
         for param in twiss.__dict__:
             if twiss.__dict__[param] != tws_ref.__dict__[param]:
-                lines.append('tws0.' + str(param) + ' = ' + str(twiss.__dict__[param]) + '\n')
+                lines.append('twiss0.' + str(param) + ' = ' + str(twiss.__dict__[param]) + '\n')
         return lines
 
     @staticmethod
     def beam2input(beam):
+        from ocelot.cpbd.beam.core import Beam
+
         lines = []
         beam_ref = Beam()
         lines.append('beam = Beam()\n')
@@ -181,6 +251,8 @@ class LatticeIO:
 
     @staticmethod
     def _write_power_supply_id(lattice, lines=[]):
+        from ocelot.cpbd.elements import Bend, Cavity, Octupole, Quadrupole, RBend, SBend, Sextupole
+
         quads = LatticeIO._find_obj_and_create_name(lattice, types=[Quadrupole])
         sexts = LatticeIO._find_obj_and_create_name(lattice, types=[Sextupole])
         octs = LatticeIO._find_obj_and_create_name(lattice, types=[Octupole])
@@ -285,6 +357,8 @@ class LatticeIO:
         :param element: input Element
         :return: A String that contains an matrix element in a python readable format
         """
+        import numpy as np
+
         for key in ("r", "t", "b"):
             value = getattr(element, key)
             if np.shape(value) == (6, 6):
@@ -325,11 +399,16 @@ class LatticeIO:
         :param element: input Element
         :return: A String that contains an element in a python readable format
         """
+        import numpy as np
+
         params = []
 
         element_type = element.__class__.__name__
         element_ref = type(element)()
         params_order = LatticeIO._element_init_params(element)
+        # Alignment kwargs belong to the magnet atom and must survive a round trip.
+        if "dtilt" in vars(element.element):
+            params_order.extend(name for name in ("dx", "dy", "dtilt") if name not in params_order)
 
         for param in params_order:
             # fix for parameter 'eid'

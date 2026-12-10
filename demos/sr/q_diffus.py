@@ -1,11 +1,18 @@
 __author__ = 'Sergey Tomin'
 
-from pylab import *
-from ocelot.rad import *
-from ocelot import *
-from copy import deepcopy
+import sys
 from time import time
+from copy import deepcopy
+import numpy as np
+import matplotlib
+import matplotlib.pyplot as plt
 import scipy.stats as stats
+
+sys.path.append("../..")
+
+from ocelot import Undulator, MagneticLattice, Beam
+from ocelot.rad import calculate_radiation, Screen, sigma_gamma_quat
+
 font = {'size': 20}
 matplotlib.rc('font', **font)
 
@@ -30,7 +37,7 @@ start = time()
 nund = 1               # Number of undulators
 nperiods = 125          # Period numbers per undulator
 kp = 1                  # applying energy diffusion "kick" every N period
-npls = 150              # particles number
+npls = 5 if matplotlib.get_backend().lower() == "agg" else 150  # particles number
 
 U40_short = Undulator(nperiods=kp, lperiod=0.040, Kx=4, eid="und")
 
@@ -53,10 +60,10 @@ sigma = sigma_gamma_quat(beam.E, U40_short.Kx, U40_short.lperiod, U40_short.lper
 
 num_bins = 50
 # the histogram of the data
-n, bins, patches = plt.hist((np.array(Uq) - beam.E)/beam.E, num_bins, normed=1, facecolor='green', alpha=0.5)
+n, bins, patches = plt.hist((np.array(Uq) - beam.E)/beam.E, num_bins, density=True, facecolor='green', alpha=0.5)
 
 print("sigma = ", sigma)
-print(sigma/sqrt(nund*nperiods))
+print(sigma/np.sqrt(nund*nperiods))
 y = stats.norm.pdf(bins, 0, sigma)
 plt.plot(bins, y, 'r--', lw=2)
 plt.xlabel(r'$\delta E/ E $')
@@ -78,8 +85,8 @@ print("time = ", time() - start)
 plt.plot(E_no, t_no/max_I, lw=2, label="no quantum fluct.")
 plt.plot(screen.Eph, total/max_I, lw=2, label="quantum fluct.")
 plt.grid(True)
-legend()
-xlabel(r"$E_{ph}$")
-#ylabel("Flux, ph/s/mm^2/(0.1%BW)")
-ylabel("Normalized intens")
-show()
+plt.legend()
+plt.xlabel(r"$E_{ph}$")
+#plt.ylabel("Flux, ph/s/mm^2/(0.1%BW)")
+plt.ylabel("Normalized intens")
+plt.show()

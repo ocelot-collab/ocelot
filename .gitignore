@@ -1,4 +1,5 @@
 *.xml
+__pycache__/
 *.pyc
 *.idea
 *.swp
@@ -19,10 +20,13 @@ dev_tests/__init__.py
 docs/_build/
 docs/_sources
 # ignore tmp files that are created when execuding pytests
-tmp_*
-test.ast
-test.fmt1
-test.npz
+tmp/*
+!.gitkeep
 unit_tests/ebeam_test/linac_orb_correct/ref_results/test.p
 unit_tests/ebeam_test/section_track/data/
-filed_map.txt
+
+# Generated demo output
+iframe_figures/
+/demos/ebeam/da.txt
+/demos/ebeam/da_axis.txt
+/demos/sr/animation.html

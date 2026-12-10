@@ -7,8 +7,19 @@ Versioning is date based: `YY.MM.patch`.
 
 ## [Unreleased]
 
+### Security
+
+- Fixed arbitrary Python execution when importing shared lattice files.
+  `read_lattice_elegant()` now parses numeric survey and parameter fields
+  with `float()`. `madx2ocelot()` now builds elements directly from supported
+  MAD-X sequence declarations and arithmetic expressions. It rejects macros
+  and file inclusion. RF cavities specified by harmonic number also require
+  an explicit `FREQ` in MHz. Thanks to
+  @r3vpwnx for reporting [#329](https://github.com/ocelot-collab/ocelot/issues/329).
+
 ### Added
 
+- Added RF voltage scans over selected cavities for dispersion measurements.
 - Added zero-length `SRot` and `YRot` elements for EuXFEL surveys. They rotate
   the downstream frame about the local longitudinal and vertical axes,
   respectively, and use identity particle maps.
@@ -25,6 +36,8 @@ Versioning is date based: `YY.MM.patch`.
 
 ### Changed
 
+- Generated lattice files now name the initial Twiss object `twiss0`.
+  Lattice export functions still accept the legacy `tws0` keyword.
 - Exposed `energy_loss`, `quant_diff`, `filling_coeff`, `radius`, and `step`
   as named keyword parameters of `SpontanRadEffects`. Misspelled constructor
   options now raise a `TypeError`.
@@ -66,6 +79,12 @@ Versioning is date based: `YY.MM.patch`.
 
 ### Fixed
 
+- Corrected the longitudinal intrabeam scattering rate and the on-axis
+  longitudinal space-charge impedance for a uniform round beam.
+- Corrected trajectory and dispersion response matrices and preserved the
+  initial corrector settings during tracking probes.
+- Fixed reference-energy tracking in beam-based alignment and restricted the
+  SASE1 example fit to quadrupoles observable in its measurements.
 - `LatticeEnergyProfile` preserves physical transverse momenta as well as
   individual particle energies when switching to a magnetic section's design
   reference. This corrects fixed-magnet tracking of off-energy bunches.

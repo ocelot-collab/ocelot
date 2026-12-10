@@ -64,58 +64,58 @@ def read_lattice_elegant(file_flo, file_par):
         print( stype,sname)
         if stype=='QUAD':
             quad = Quadrupole(eid=sname)
-            quad.s=eval(v[i_s])
-            quad.z=eval(v[i_Z])
+            quad.s=float(v[i_s])
+            quad.z=float(v[i_Z])
             lattice=lattice+[quad]
         elif stype in ["DRIF", "LSCDRIFT", "CSRDRIFT", "KICKER", "ECOL"]:
             drift = Drift(eid=sname)
-            drift.s=eval(v[i_s])
-            drift.z=eval(v[i_Z])
+            drift.s=float(v[i_s])
+            drift.z=float(v[i_Z])
             lattice=lattice+[drift]
         elif stype in ["MARK", "WATCH"]:
             mark = Marker(eid=sname)
-            mark.s=eval(v[i_s])
-            mark.z=eval(v[i_Z])
+            mark.s=float(v[i_s])
+            mark.z=float(v[i_Z])
             lattice=lattice+[mark]
         elif stype=='SEXT':
             sext = Sextupole(eid=sname)
-            sext.s=eval(v[i_s])
-            sext.z=eval(v[i_Z])
+            sext.s=float(v[i_s])
+            sext.z=float(v[i_Z])
             lattice=lattice+[sext]
         elif (stype=='CSBEND') or (stype == 'CSRCSBEND') or (stype == 'SBEN'):
             sben = Bend(l=1, eid=sname)
-            sben.s=eval(v[i_s])
-            sben.z=eval(v[i_Z])
+            sben.s=float(v[i_s])
+            sben.z=float(v[i_Z])
             lattice=lattice+[sben]
         elif (stype=='CRBEND') or (stype=='CSRCRBEND'):
             rben= RBend (eid=sname)
-            rben.s=eval(v[i_s])
-            rben.z=eval(v[i_Z])
+            rben.s=float(v[i_s])
+            rben.z=float(v[i_Z])
             lattice=lattice+[rben]
         elif stype=='WIGGLER':
             undulator = Undulator(eid=sname, lperiod=0, nperiods=0, Kx=0)
-            undulator.s=eval(v[i_s])
-            undulator.z=eval(v[i_Z])
+            undulator.s=float(v[i_s])
+            undulator.z=float(v[i_Z])
             lattice=lattice+[undulator]   
         elif stype=='RFCA':
             cavity = Cavity(eid=sname, l=0)
-            cavity.s=eval(v[i_s])
-            cavity.z=eval(v[i_Z])
+            cavity.s=float(v[i_s])
+            cavity.z=float(v[i_Z])
             lattice=lattice+[cavity]   
         elif stype=='HKICK':
             hcor = Hcor(eid=sname)
-            hcor.s=eval(v[i_s])
-            hcor.z=eval(v[i_Z])
+            hcor.s=float(v[i_s])
+            hcor.z=float(v[i_Z])
             lattice=lattice+[hcor]
         elif stype=='VKICK':
             vcor = Vcor(eid=sname)
-            vcor.s=eval(v[i_s])
-            vcor.z=eval(v[i_Z])
+            vcor.s=float(v[i_s])
+            vcor.z=float(v[i_Z])
             lattice=lattice+[vcor]
         elif stype=='MONI':
             monitor = Monitor(eid=sname)
-            monitor.s=eval(v[i_s])
-            monitor.z=eval(v[i_Z])
+            monitor.s=float(v[i_s])
+            monitor.z=float(v[i_Z])
             lattice=lattice+[monitor]
             
     n_par=len(data_par)
@@ -129,51 +129,51 @@ def read_lattice_elegant(file_flo, file_par):
             stype=data_par[pos][3]
         if pos>n_par-2:
             break
-        elem.l=eval(data_par[pos][2])
+        elem.l=float(data_par[pos][2])
         if elem.__class__ == Quadrupole:
-            elem.k1=eval(data_par[pos+1][2])
-            elem.tilt = eval(data_par[pos+2][2])
+            elem.k1=float(data_par[pos+1][2])
+            elem.tilt = float(data_par[pos+2][2])
         elif elem.__class__ == Sextupole:
-            elem.k2=eval(data_par[pos+1][2])
+            elem.k2=float(data_par[pos+1][2])
         elif elem.__class__ == Bend:
-            elem.angle=eval(data_par[pos+1][2])
+            elem.angle=float(data_par[pos+1][2])
             if stype in ['CRBEND', 'CSRCRBEND', 'CSRCSBEND', "CSBEND"]:
-                elem.e1 = eval(data_par[pos+10][2])
-                elem.e2 = eval(data_par[pos+11][2])
-                elem.tilt = eval(data_par[pos+12][2])
-                elem.fint1 = eval(data_par[pos+16][2])
-                elem.fint2 = eval(data_par[pos+16][2])
+                elem.e1 = float(data_par[pos+10][2])
+                elem.e2 = float(data_par[pos+11][2])
+                elem.tilt = float(data_par[pos+12][2])
+                elem.fint1 = float(data_par[pos+16][2])
+                elem.fint2 = float(data_par[pos+16][2])
             if stype=='SBEN':
-                elem.e1=eval(data_par[pos+3][2])
-                elem.e2=eval(data_par[pos+4][2])
-                elem.tilt=eval(data_par[pos+5][2])
+                elem.e1=float(data_par[pos+3][2])
+                elem.e2=float(data_par[pos+4][2])
+                elem.tilt=float(data_par[pos+5][2])
         elif elem.__class__ == RBend:
-            elem.angle=eval(data_par[pos+1][2])
-            elem.tilt=eval(data_par[pos+12][2])
+            elem.angle=float(data_par[pos+1][2])
+            elem.tilt=float(data_par[pos+12][2])
         elif elem.__class__ == Undulator:
-            elem.l=eval(data_par[pos][2])
+            elem.l=float(data_par[pos][2])
             #print( elem.l)
-            elem.nperiods=eval(data_par[pos+8][2])/2
+            elem.nperiods=float(data_par[pos+8][2])/2
             #print (elem.nperiods)
             elem.lperiod=elem.l/elem.nperiods
-            elem.Kx=eval(data_par[pos+2][2])
+            elem.Kx=float(data_par[pos+2][2])
             elem.Ky=0
         elif elem.__class__ == Cavity:
-            elem.l=eval(data_par[pos][2])
-            elem.v=eval(data_par[pos+1][2])*1e-9  # V -> GV
-            elem.phi=(eval(data_par[pos+2][2])-90)#/180.*np.pi
-            elem.f=eval(data_par[pos+3][2])
+            elem.l=float(data_par[pos][2])
+            elem.v=float(data_par[pos+1][2])*1e-9  # V -> GV
+            elem.phi=(float(data_par[pos+2][2])-90)#/180.*np.pi
+            elem.f=float(data_par[pos+3][2])
             elem.delta_e=elem.v*cos(elem.phi)  # in GeV
         elif elem.__class__ == Hcor:
-            elem.l=eval(data_par[pos][2])
+            elem.l=float(data_par[pos][2])
         elif elem.__class__ == Vcor:
-            elem.l=eval(data_par[pos][2])
+            elem.l=float(data_par[pos][2])
         elif elem.__class__ == Monitor:
-            elem.l=eval(data_par[pos][2])
+            elem.l=float(data_par[pos][2])
         elif elem.__class__ == Marker:
-            elem.l= 0. # eval(data_par[pos][2])
+            elem.l= 0.
         elif elem.__class__ == Drift:
-            elem.l=eval(data_par[pos][2])
+            elem.l=float(data_par[pos][2])
         elem.id = elem.id.replace('.','_')
         elem.id = elem.id.replace('[','_')
         elem.id = elem.id.replace(']','')

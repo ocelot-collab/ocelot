@@ -1,7 +1,9 @@
 import runpy
 
 import numpy as np
+import pytest
 
+from ocelot.cpbd.beam import Twiss
 from ocelot.cpbd.elements import Bend, Cavity, Drift, Matrix, Quadrupole
 from ocelot.cpbd.latticeIO import LatticeIO
 from ocelot.cpbd.magnetic_lattice import MagneticLattice
@@ -11,6 +13,21 @@ def _load_namespace(lines):
     namespace = {}
     exec("".join(lines), namespace)
     return namespace
+
+
+@pytest.mark.parametrize("twiss_id", ["STSUB.385.B2", "Q'1 \"B2\" \\ µ\n", "123"])
+def test_save_and_reload_twiss_id(tmp_path, twiss_id):
+    """Entrance IDs are strings, even if they look like Python expressions."""
+    lattice = MagneticLattice([Drift(l=1., eid="D1"), Quadrupole(l=0.2, eid="Q1")])
+    entrance = Twiss(beta_x=4., beta_y=3., E=np.float64(2.4))
+    entrance.id = twiss_id
+    path = tmp_path / "lattice.py"
+    lattice.save_as_py_file(path, twiss0=entrance)
+
+    restored = runpy.run_path(str(path))["twiss0"]
+    assert restored.id == twiss_id
+    assert restored.E == entrance.E
+    assert entrance.id == twiss_id
 
 
 def test_save_and_reload_survey_rotations(tmp_path):

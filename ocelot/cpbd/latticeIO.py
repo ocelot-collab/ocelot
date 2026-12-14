@@ -170,9 +170,12 @@ class LatticeIO:
         lines = []
         tws_ref = Twiss()
         lines.append('twiss0 = Twiss()\n')
-        for param in twiss.__dict__:
-            if twiss.__dict__[param] != tws_ref.__dict__[param]:
-                lines.append('twiss0.' + str(param) + ' = ' + str(twiss.__dict__[param]) + '\n')
+        for param, value in vars(twiss).items():
+            if value != vars(tws_ref)[param]:
+                # Quote string IDs such as STSUB.385.B2. Keep NumPy scalars
+                # as plain numbers so the lattice needs no NumPy import.
+                literal = repr(str(value)) if isinstance(value, str) else str(value)
+                lines.append(f"twiss0.{param} = {literal}\n")
         return lines
 
     @staticmethod

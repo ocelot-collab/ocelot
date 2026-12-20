@@ -7,11 +7,12 @@ from ocelot.cpbd.transformations.second_order import SecondTM
 
 
 class Aperture(OpticElement):
-    """
-    Aperture
-    xmax - half size in horizontal plane in [m],
-    ymax - half size in vertical plane in [m],
-    type - "rect" or "ellipt".
+    """Zero-length aperture with horizontal and vertical half-widths in metres.
+
+    Set ``type="rect"`` for a rectangle or ``type="ellipt"`` for an ellipse.
+    The centre is at ``(dx, dy)`` and the half-widths are ``xmax`` and ``ymax``.
+    Use a distinct aperture object at each location and call
+    ``Navigator.activate_apertures()`` before tracking to apply the cuts.
     """
     default_tm = TransferMap
     supported_tms = {TransferMap, SecondTM}

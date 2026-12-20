@@ -79,6 +79,9 @@ Versioning is date based: `YY.MM.patch`.
 
 ### Fixed
 
+- `Navigator.activate_apertures()` now raises `ValueError` for repeated
+  `start` or `stop` objects. It validates all selected aperture locations
+  before registering any cuts.
 - Corrected the longitudinal intrabeam scattering rate and the on-axis
   longitudinal space-charge impedance for a uniform round beam.
 - Corrected trajectory and dispersion response matrices and preserved the

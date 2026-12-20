@@ -194,6 +194,11 @@ APIs that accept only an element object and require one lattice position raise
 first or last occurrence. Element IDs are not used for this check because IDs
 need not be unique.
 
+`navi.activate_apertures(start=first, stop=last)` includes `first` and
+excludes `last`. Each supplied boundary and each selected `Aperture` must
+occur exactly once in the full lattice. Use a unique `Marker` to delimit a
+range next to a reused drift. Omit both boundaries to activate all apertures.
+
 Attaching calculated Twiss parameters directly to elements remains available
 as a convenience for small scripts. Attach only selected unique elements when
 the lattice contains reused objects:

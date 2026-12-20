@@ -96,6 +96,9 @@ class Navigator:
 
             Note:
                 The physical process starts at the beginning of elem1 and ends at the beginning of elem2.
+
+        activate_apertures(start=None, stop=None):
+            Registers aperture cuts from start (included) to stop (excluded).
     """
 
     def __init__(self, lattice, unit_step=1.0):
@@ -173,27 +176,40 @@ class Navigator:
             self.process_table.add_physics_proc(process, e1, e2)
         self.ref_process_table = deepcopy(self.process_table)
 
-    def activate_apertures(self, start=None, stop=None):
-        """
-        activate apertures if thea exist in the lattice from
+    def activate_apertures(self, start=None, stop=None) -> None:
+        """Register rectangular and elliptical aperture cuts in lattice order.
 
-        :param start: element,  activate apertures starting form element 'start' element
-        :param stop: element, activate apertures up to 'stop' element
-        :return:
+        With no arguments, select the whole lattice. Each supplied boundary
+        and each selected ``Aperture`` must occur exactly once in the full
+        lattice by object identity. Distinct objects may share an ID. Use a
+        unique marker to delimit a range next to a reused element.
+
+        :param start: First element to include. Defaults to the lattice entrance.
+        :param stop: First element to exclude. Defaults to the end of the lattice.
+        :raises ValueError: If a boundary is missing or repeated, or a selected
+            aperture is repeated. No new cuts are registered in these cases.
         """
-        id1 = self.lat.sequence.index(start) if start is not None else None
-        id2 = self.lat.sequence.index(stop) if stop is not None else None
-        for elem in self.lat.sequence[id1:id2]:
-            # TODO: Move this logic to element class. __name__ is used temporary to break circular import.
-            if elem.__class__ == Aperture:
-                if elem.type == "rect":
-                    ap = RectAperture(xmin=-elem.xmax + elem.dx, xmax=elem.xmax + elem.dx,
-                                      ymin=-elem.ymax + elem.dy, ymax=elem.ymax + elem.dy)
-                    self.add_physics_proc(ap, elem, elem)
-                elif elem.type == "ellipt":
-                    ap = EllipticalAperture(xmax=elem.xmax, ymax=elem.ymax,
-                                            dx=elem.dx, dy=elem.dy)
-                    self.add_physics_proc(ap, elem, elem)
+        first = self.lat.resolve_element_index(start) if start is not None else None
+        last = self.lat.resolve_element_index(stop) if stop is not None else None
+        apertures = []
+        processes = []
+        for elem in self.lat.sequence[first:last]:
+            if elem.__class__ is not Aperture:
+                continue
+            if elem.type == "rect":
+                process = RectAperture(xmin=-elem.xmax + elem.dx, xmax=elem.xmax + elem.dx,
+                                       ymin=-elem.ymax + elem.dy, ymax=elem.ymax + elem.dy)
+            elif elem.type == "ellipt":
+                process = EllipticalAperture(xmax=elem.xmax, ymax=elem.ymax, dx=elem.dx, dy=elem.dy)
+            else:
+                continue
+            # Validate every kick location before modifying the process table.
+            self.lat.resolve_element_index(elem)
+            apertures.append(elem)
+            processes.append(process)
+
+        if apertures:
+            self.add_physics_processes(processes, apertures, apertures)
 
     def check_overjump(self, dz, processes, phys_steps):
         phys_steps_red = phys_steps - dz

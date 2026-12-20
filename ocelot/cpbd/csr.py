@@ -16,8 +16,11 @@ from ocelot.cpbd.elements.bend import Bend
 from ocelot.cpbd.elements.rbend import RBend
 from ocelot.cpbd.elements.sbend import SBend
 from ocelot.cpbd.elements.undulator import Undulator
+from ocelot.cpbd.elements.undulator_atom import UndulatorAtom
 from ocelot.cpbd.elements.xyquadruple import XYQuadrupole
+from ocelot.cpbd.elements.xyquadrupole_atom import XYQuadrupoleAtom
 from ocelot.cpbd.high_order import arcline, rk_track_in_field, _rk_reference
+from ocelot.cpbd.magnetic_lattice import MagneticLattice
 from ocelot.cpbd.physics_proc import PhysProc
 
 
@@ -972,12 +975,25 @@ class CSR(PhysProc):
 
         return K1
 
-    def _undulator_trajectory(self, elem):
-        """Sample a field orbit to the local Cartesian exit plane Z=elem.l."""
+    def _undulator_trajectory(
+        self, elem: Undulator, offset: float = 0., end: float | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return arc lengths, positions, unit tangents and lattice distances.
+
+        All lengths are in metres. ``offset`` and ``end`` select either the
+        whole undulator or one half in its local Cartesian Z coordinate.
+        Integrate from the physical entrance to preserve the field phase,
+        then shift the selected section's position and arc length to zero.
+        The two vector arrays have shape (number of samples, 3).
+        """
         from scipy.interpolate import CubicHermiteSpline
 
+        assert isinstance(elem.element, UndulatorAtom)
         field = elem.element.get_csr_mag_field(self.energy, use_end_poles=self.end_poles)
         count = max(1, int(np.ceil(elem.l / self.traj_step)))
+        partial = offset > 0. or (end is not None and end < elem.l)
+        if partial:
+            count += count % 2  # sample the exact centre in Cartesian Z
         tracked, paths = rk_track_in_field(np.zeros((6, 1)), s_stop=elem.l, N=count + 1,
                                            energy=self.energy, mag_field=field, return_path=True)
         tracked = tracked.reshape(-1, 9)
@@ -985,6 +1001,11 @@ class CSR(PhysProc):
         tangents = np.column_stack((tracked[:, 1], tracked[:, 3], np.ones(count + 1)))
         tangents /= np.linalg.norm(tangents, axis=1)[:, None]
         path = paths[:, 0]
+        if partial:
+            section = slice(count // 2, None) if offset else slice(None, count // 2 + 1)
+            path = path[section] - path[section][0]
+            positions = positions[section] - positions[section][0]
+            tangents = tangents[section]
         count = max(1, int(np.ceil(path[-1] / self.traj_step)))
         arc = np.linspace(0., path[-1], count + 1)
         # Positions and their derivatives describe one smooth curve. Linear
@@ -999,7 +1020,7 @@ class CSR(PhysProc):
         """Convert distance from the CSR entrance to physical orbit arc length."""
         return np.interp(lattice_s, self._trajectory_lattice_s, self.csr_traj[0])
 
-    def prepare(self, lat):
+    def prepare(self, lat: MagneticLattice) -> np.ndarray:
         """
         Build the reference orbit used by the CSR kernel in one Cartesian frame.
 
@@ -1009,6 +1030,11 @@ class CSR(PhysProc):
         arc length in metres, not Cartesian Z or Navigator lattice distance.
         The latter differ inside undulators and are mapped separately.
 
+        Navigator registrations use the chosen faces. A centre boundary
+        clips the trajectory to half the element and retains the actual
+        field and bend radius. Direct calls with only element indices
+        include both endpoint elements.
+
         Args:
             lat (MagneticLattice): The magnetic lattice for which the calculations are performed.
 
@@ -1017,6 +1043,16 @@ class CSR(PhysProc):
                 - `traj[0, :]`: Physical arc length from the CSR entrance.
                 - `traj[1, :]`, `traj[2, :]`, `traj[3, :]`: Rectangular coordinates.
                 - `traj[4, :]`, `traj[5, :]`, `traj[6, :]`: Tangential unit vectors.
+
+        Examples
+        --------
+        Generate the trajectory from the bend centre to its exit.
+
+        .. code-block:: python
+
+            proc = ocl.CSR(energy=0.13)
+            nav.add_physics_proc(proc, bend.centre, bend.exit)
+            trajectory = proc.csr_traj
         """
         self.check_step()
         _validate_binning(self.charge_binning_fraction, self.n_bin, self.m_bin)
@@ -1032,11 +1068,19 @@ class CSR(PhysProc):
             self.total_wake = 0
 
 
-        self.z_csr_start = sum(p.l for p in lat.sequence[:self.indx0])
-        # Navigator stops at the entrance of indx1. Preserve the historical
-        # inclusive range for direct prepare() calls that only set indices.
-        stop = self.indx1 if self.s_stop is not None else self.indx1 + 1
-        elements = lat.sequence[self.indx0:stop]
+        if self._observations:
+            assert self.s_start is not None
+            self.z_csr_start = self.s_start
+            start, stop, from_centre, to_centre = lat._section_bounds(*self._observations)
+        else:
+            from_centre = to_centre = False
+            if self.indx0 is None or self.indx1 is None:
+                raise CSRConfigurationError("CSR.prepare requires a start and stop position")
+            self.z_csr_start = sum(p.l for p in lat.sequence[:self.indx0])
+            # Direct prepare() calls with only indices include the stop element.
+            start = self.indx0
+            stop = self.indx1 if self.s_stop is not None else self.indx1 + 1
+        elements = lat.sequence[start:stop]
         if any(isinstance(elem, Undulator) for elem in elements) and not self.rk_traj:
             self.rk_traj = True
             logger.warning("CSR: Undulator element is in CSR section --> rk_traj = True")
@@ -1049,17 +1093,27 @@ class CSR(PhysProc):
         lattice_samples = [np.array([0.])]
         lattice_s = 0.
         trajectory_frame = np.eye(3)
-        for elem in elements:
+        for index, elem in enumerate(elements, start):
             if not np.isfinite(elem.l) or elem.l < 0:
                 raise CSRConfigurationError("CSR element lengths must be nonnegative and finite")
             if elem.l == 0:
                 continue
-            count = max(1, int(np.round(elem.l / self.traj_step)))
-            arc = np.linspace(0., elem.l, count + 1)
+            offset = elem.l / 2 if from_centre and index == start else 0.
+            end = elem.l / 2 if to_centre and index == stop - 1 else elem.l
+            length = end - offset
+            count = max(1, int(np.round(length / self.traj_step)))
+            arc = np.linspace(0., length, count + 1)
             local_lattice_s = arc
             exit_frame = np.eye(3)
+            field_provider = getattr(elem.element, "get_mag_field", None) if self.rk_traj else None
             if isinstance(elem, Undulator):
-                arc, positions, tangents, local_lattice_s = self._undulator_trajectory(elem)
+                arc, positions, tangents, local_lattice_s = self._undulator_trajectory(elem, offset, end)
+                if offset:
+                    # The new CSR frame starts tangent to the field orbit.
+                    from scipy.spatial.transform import Rotation
+                    frame = Rotation.align_vectors(tangents[0], [0., 0., 1.])[0].as_matrix()
+                    positions = positions @ frame
+                    tangents = tangents @ frame
                 # Parallel transport the transverse axes without imposing a
                 # rotation about the tangent (the same Bishop convention as RK).
                 for direction in tangents[1:]:
@@ -1069,16 +1123,19 @@ class CSR(PhysProc):
                                       [axis[2], 0., -axis[0]],
                                       [-axis[1], axis[0], 0.]])
                     exit_frame = (np.eye(3) + cross + cross @ cross / (1. + cosine)) @ exit_frame
-            elif self.rk_traj and hasattr(elem.element, "get_mag_field"):
-                # Fields are evaluated in this element's entrance frame. Arc
-                # integration reaches exactly elem.l, independent of bend angle.
-                field = elem.element.get_mag_field(self.energy)
-                positions, frames = _rk_reference(arc, self.traj_step, self.energy, field,
-                                                  require_forward_z=False)
-                tangents = frames[:, :, 2]
-                exit_frame = frames[-1]
-            elif isinstance(elem, XYQuadrupole):
-                positions, frames = elem.element._reference_geometry(arc)
+            elif callable(field_provider) or isinstance(elem, XYQuadrupole):
+                # Evaluate fields from the actual entrance, then express the
+                # selected arc in the frame at the process start.
+                if callable(field_provider):
+                    field = field_provider(self.energy)
+                    positions, frames = _rk_reference(arc + offset, self.traj_step, self.energy, field,
+                                                      require_forward_z=False)
+                else:
+                    assert isinstance(elem.element, XYQuadrupoleAtom)
+                    positions, frames = elem.element._reference_geometry(arc + offset)
+                if offset:
+                    positions = (positions - positions[0]) @ frames[0]
+                    frames = frames[0].T @ frames
                 tangents = frames[:, :, 2]
                 exit_frame = frames[-1]
             else:
@@ -1090,10 +1147,10 @@ class CSR(PhysProc):
                     cross = np.array([[0., -axis[2], axis[1]],
                                       [axis[2], 0., -axis[0]],
                                       [-axis[1], axis[0], 0.]])
-                    angle = abs(elem.angle)
+                    angle = abs(elem.angle) * (length / elem.l)
                     exit_frame = np.eye(3) + np.sin(angle) * cross + 2 * np.sin(angle / 2)**2 * (cross @ cross)
                 local = arcline(np.array([[0., 0., 0., 0., 0., 0., 1.]]).T,
-                                elem.l, self.traj_step, radius_vector)
+                                length, self.traj_step, radius_vector)
                 arc, positions, tangents = local[0], local[1:4].T, local[4:7].T
                 local_lattice_s = arc
 
@@ -1103,7 +1160,7 @@ class CSR(PhysProc):
             segment = np.vstack((entrance[0] + arc, xyz, directions))
             segments.append(segment[:, 1:])
             lattice_samples.append(lattice_s + local_lattice_s[1:])
-            lattice_s += elem.l
+            lattice_s += length
             entrance = segment[:, -1]
             trajectory_frame = trajectory_frame @ exit_frame
         self.csr_traj = np.column_stack(segments)

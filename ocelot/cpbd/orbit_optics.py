@@ -23,6 +23,7 @@ import numpy as np
 from ocelot.cpbd.beam import Particle, Twiss
 from ocelot.cpbd.elements.optic_element import OpticElement
 from ocelot.cpbd.magnetic_lattice import MagneticLattice
+from ocelot.cpbd.observation import Face, ResolvedObservation
 from ocelot.cpbd.transformations.linearization import map_derivatives
 from ocelot.cpbd.transformations.transformation import Transformation
 
@@ -245,19 +246,49 @@ def trace_orbit_optics(
     n_points: int | None,
     targets: Iterable[tuple[OpticElement, int]],
     modes: np.ndarray | None = None,
+    *,
+    observations: list[ResolvedObservation] | None = None,
 ) -> list[Twiss]:
     """Track the reference particle and report linear optics along its path.
 
     Each sample combines the reference orbit with the beam ellipse propagated
     by the cumulative Jacobian. Dispersion gives the changes in transverse
     position and momentum per unit change in the local relative energy coordinate.
+
+    ``tws0`` gives the reference coordinates, energy [GeV] and position [m]
+    at the entrance. With ``modes``, the reported phases [rad] follow the
+    position projections of the closed-orbit eigenvectors. Otherwise the
+    phases follow the transverse planes.
+
+    Callers resolve ``observations`` to sequence indices and faces before
+    propagation. This returns one independent Twiss per request, including
+    duplicates. Without observations, use ``n_points`` for a uniform grid or
+    ``None`` for map boundaries with optional exit attachments in ``targets``.
+
+    Examples
+    --------
+    Use the public interface to launch a particle 1 mm off axis and sample
+    the local focusing halfway through a sextupole.
+
+    >>> import ocelot as ocl
+    >>> sext = ocl.Sextupole(l=.2, k2=10.)
+    >>> lat = ocl.MagneticLattice([sext], method={"global": ocl.SecondTM})
+    >>> seed = ocl.Twiss(E=1., beta_x=2., beta_y=4.)
+    >>> point, = ocl.twiss(lat, seed, reference_orbit=ocl.Particle(x=.001),
+    ...                    observations=sext.centre)
+    >>> float(point.s)
+    0.1
     """
     dispersion = np.array([tws0.Dx, tws0.Dxp, tws0.Dy, tws0.Dyp, 0., 1.])
     last_phase = np.array([tws0.mux, tws0.muy], dtype=float)
     last_modes = modes.copy() if modes is not None else None
 
     def sample(state: _OrbitMap, eid: str) -> Twiss:
-        # The cumulative Jacobian retains longitudinal feedback from intervening maps.
+        """Build a Twiss at the current orbit and update the phase history.
+
+        Using the full entrance-to-sample Jacobian retains longitudinal
+        feedback from preceding maps when evaluating the local dispersion.
+        """
         out = Twiss.track(state.matrix, tws0)
         out.x, out.xp, out.y, out.yp, out.tau, out.p = state.orbit
         out.s, out.E, out.id = state.s, state.energy, eid
@@ -282,11 +313,48 @@ def trace_orbit_optics(
             out.mux, out.muy = phase
         return out
 
+    state = _OrbitMap.entrance(tws0)
+    if observations is not None:
+        from ocelot.cpbd.optics import _phase_probes, _trace_observations
+
+        def advance_face(element: OpticElement, previous: Twiss, face: Face) -> Twiss:
+            """Sample a centre or exit starting from the same entrance orbit.
+
+            Interior probes resolve phase turns. Only an exit commits the
+            orbit, Jacobian and phase history for the next element, so asking
+            for a centre cannot alter any downstream observation.
+            """
+            nonlocal state, last_phase, last_modes
+            current = state
+            saved_history = None
+            if face == "centre":
+                length = element.l / 2
+                maps = element.get_section_tms(length)
+                saved_history = last_phase.copy(), None if last_modes is None else last_modes.copy()
+            else:
+                length = element.l
+                maps = element.tms
+            for tm in maps:
+                if tm.length:
+                    for z in _phase_probes(element, length):
+                        partial = state
+                        for section in element.get_section_tms(z):
+                            partial = partial.advance(section)
+                        sample(partial, element.id)
+                current = current.advance(tm)
+                previous = sample(current, element.id)
+            if saved_history is None:
+                state = current
+            else:
+                last_phase, last_modes = saved_history
+            return previous
+
+        return _trace_observations(lattice, tws0, observations, advance_face)
+
     grid = None if n_points is None else tws0.s + np.linspace(0., lattice.totalLen, n_points)
     samples = [tws0] if grid is None or len(grid) else []
     point = 1
     previous = tws0
-    state = _OrbitMap.entrance(tws0)
     exits = []
     for elem in lattice.sequence:
         entrance = state

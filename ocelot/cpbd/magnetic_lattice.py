@@ -4,21 +4,28 @@ from ocelot.cpbd import beam
 from ocelot.cpbd.elements.optic_element import OpticElement
 from ocelot.cpbd.elements.element import Element
 from ocelot.cpbd.elements.marker import Marker
+from ocelot.cpbd.elements.magnet import Magnet
 from ocelot.cpbd.elements.drift import Drift
 from ocelot.cpbd.elements.monitor import Monitor
 from ocelot.cpbd.elements.unknown_element import UnknownElement
 from ocelot.cpbd.elements.matrix import Matrix
+from ocelot.cpbd.observation import Face, Observation, ResolvedObservation, position_key
 from ocelot.cpbd.transformations.kick import KickTM
 from ocelot.cpbd.transformations.second_order import SecondTM
 from ocelot.cpbd.transformations.transfer_map import TransferMap
+from ocelot.cpbd.transformations.transformation import TMTypes, Transformation
 from ocelot.cpbd.tm_utils import transfer_maps_mult
 from ocelot.common.globals import m_e_GeV
 
 import logging
 import re
 from collections import defaultdict
-from typing import Mapping, Sequence, Tuple, Callable, Any, Generator, Iterator, Type, TypeVar, List, Literal
+from typing import (
+    Any, Callable, Generator, Iterable, Iterator, Literal, Mapping, NamedTuple,
+    Protocol, Sequence, Tuple, TypeAlias, TypeVar, Union, overload,
+)
 import numpy as np
+from numpy.typing import NDArray
 
 _logger = logging.getLogger(__name__)
 
@@ -26,8 +33,48 @@ _logger = logging.getLogger(__name__)
 # insert_markers_by_predicate
 MarkersInsertionReturnType = Mapping[Element, Sequence[Tuple[Marker, Marker]]]
 
-# to solve typing issue in PyCharm
-E = TypeVar('E', bound=OpticElement)
+_Cell: TypeAlias = Iterable[Union[OpticElement, "_Cell"]]
+_Boundary: TypeAlias = OpticElement | Observation | None
+_MethodKey = TypeVar("_MethodKey", bound=str | type[OpticElement])
+_MethodValue = TypeVar("_MethodValue", bound=type[Transformation] | int)
+_FloatArray: TypeAlias = NDArray[np.float64]
+_TransferMaps: TypeAlias = tuple[_FloatArray, _FloatArray, _FloatArray]
+_TransferHistory: TypeAlias = tuple[list[_FloatArray], list[_FloatArray], list[_FloatArray], list[float]]
+
+
+class _LegacyMethod(Protocol):
+    """Support MethodTM without importing the optics module from the lattice."""
+
+    def to_dict(self) -> dict[str | type[OpticElement], type[Transformation] | int]:
+        """Return the global and per-family tracking settings, including nkick."""
+        ...
+
+
+class _SectionBounds(NamedTuple):
+    """Elements in ``sequence[begin:end]`` and any cuts through their bodies.
+
+    ``from_centre`` skips the first half of the first element. ``to_centre``
+    skips the second half of the last. Equal observations give an empty
+    interval with both flags false, including when both refer to a centre.
+    """
+
+    begin: int
+    end: int
+    from_centre: bool
+    to_centre: bool
+
+
+class _MapStep(NamedTuple):
+    """One local map in beam coordinates, before composition with earlier maps.
+
+    The map acts as ``offset + linear @ x + quadratic[x, x]``. Edge maps
+    have zero length in metres and still count as separate steps.
+    """
+
+    offset: _FloatArray
+    linear: _FloatArray
+    quadratic: _FloatArray
+    length: float
 
 
 def lattice_format_converter(elements):
@@ -137,17 +184,16 @@ def merger(lat, remaining_types=None, remaining_elems=None, init_energy=0.):
     return new_lat
 
 
-def flatten(iterable: Iterator[Any]) -> Generator[Any, None, None]:
-    """Flatten arbitrarily nested iterable.
-    Special case for strings that avoids infinite recursion.  Non iterables passed
-    as arguments are yielded.
+def flatten(iterable: Iterable[Any]) -> Generator[Any, None, None]:
+    """Yield individual elements of a nested beamline in their original order.
 
-    :param iterable: Any iterable to be flattened.
-    :raises: RecursionError
-
+    For example, ``list(flatten([(d, q), d]))`` gives ``[d, q, d]``, with both
+    placements referring to the original drift. Pass element objects as
+    leaves. Strings and self-referencing iterables cause a recursion error.
     """
 
-    def _flatten(iterable):
+    def _flatten(iterable: Iterable[Any]) -> Generator[Any, None, None]:
+        """Visit nested sequences in beam order and yield individual elements."""
         try:
             for item in iterable:
                 try:
@@ -166,16 +212,126 @@ def flatten(iterable: Iterator[Any]) -> Generator[Any, None, None]:
                              " to flatten an infinitely nested iterable.")
 
 
+def _half_element(element: OpticElement) -> OpticElement:
+    """Return an independent element for a centre cut in a uniform field.
+
+    This is only needed for a standalone lattice or a list of elements.
+    A corrector's angle is integrated over its length and must also be
+    halved. A quadrupole's strength is per unit length and stays unchanged.
+
+    Raise ``ValueError`` if shortening the element could introduce an edge,
+    reset its field profile or change the RF reference. Such sections can
+    still be propagated directly through the original element maps.
+    """
+    from copy import deepcopy
+    from ocelot.cpbd.elements import Hcor, Octupole, Quadrupole, Sextupole, Solenoid, Vcor
+
+    uniform_elements = (Drift, Quadrupole, Sextupole, Octupole, Solenoid, Hcor, Vcor)
+    if type(element) not in uniform_elements or element.mag_field is not None:
+        raise ValueError(
+            f"Cannot represent the centre cut of {type(element).__name__} '{element.id}' "
+            "as a standalone half element. Use transfer_maps or design_transfer_matrix."
+        )
+    half = deepcopy(element)
+    half.l /= 2
+    if isinstance(half, (Hcor, Vcor)):
+        half.angle /= 2
+    return half
+
+
+def _remaining_body_map(
+    element: OpticElement, centre_energy: float,
+) -> tuple[_FloatArray, _FloatArray, float]:
+    """Derive the affine map from the centre to just before the exit edge.
+
+    Evaluate the first half and the full body at the same entrance energy
+    to preserve the RF phase reference. For affine maps H (first half),
+    F (full body) and S (second half), F = S ∘ H gives
+    ``R_S @ R_H = R_F`` and ``B_S = B_F - R_S @ B_H``.
+
+    Return the offset, linear matrix and energy in GeV at the body exit.
+    Neither edge enters the solve. A singular first half raises ``ValueError``
+    because the remaining map cannot be determined uniquely.
+    """
+    half_body = TransferMap.from_element(element.element, delta_l=element.l / 2)
+    full_body = element.get_tm(TMTypes.MAIN, first_order_only=True)
+    entrance_energy = centre_energy - half_body.get_delta_e()
+    prefix = half_body.get_params(entrance_energy)
+    full = full_body.get_params(entrance_energy)
+    try:
+        linear = np.linalg.solve(prefix.get_rotated_R().T, full.get_rotated_R().T).T
+    except np.linalg.LinAlgError as exc:
+        raise ValueError(f"Singular entrance-to-centre map for '{element.id}'.") from exc
+    offset = full.B - linear @ prefix.B
+    return offset, linear, entrance_energy + full_body.get_delta_e()
+
+
+def _map_steps(
+    sequence: Sequence[OpticElement],
+    energy: float,
+    *,
+    from_centre: bool,
+    to_centre: bool,
+    design: bool,
+) -> Iterator[_MapStep]:
+    """Yield the maps traversed between the selected faces, in beam order.
+
+    ``energy`` is local to the start of this section in GeV. The two centre
+    flags clip the first and last elements of the already selected sequence.
+    Each yield corresponds to one edge or body, including zero-length kicks.
+
+    Design transport always uses first-order maps. Polynomial transport uses
+    the complete element's B, R and T accessors, or the native SecondTM slice
+    for a partial quadratic element. Evaluating a centre never replaces the
+    tracking method on the original element.
+    """
+    zero_tensor = np.zeros((6, 6, 6))
+    for i, element in enumerate(sequence):
+        second_half = from_centre and i == 0
+        first_half = to_centre and i == len(sequence) - 1
+        if not design and not (first_half or second_half):
+            # Keep the existing public polynomial accessors for complete elements.
+            for b, r, t, tm in zip(element.B(energy), element.R(energy), element.T(energy), element.tms):
+                yield _MapStep(b, r, t, tm.length)
+                energy += tm.get_delta_e()
+            continue
+
+        use_second_order = not design and type(element.get_tm(TMTypes.MAIN)) is SecondTM
+        # A long defocusing magnet can have an ill-conditioned half-map.
+        # Evaluate its field directly instead of factoring the full matrix.
+        native_body = isinstance(element.element, Magnet) and not element.has_edge
+        if second_half and not (use_second_order or native_body):
+            offset, linear, energy = _remaining_body_map(element, energy)
+            yield _MapStep(offset, linear, zero_tensor, element.l / 2)
+            maps = [tm for tm in element.first_order_tms if tm.tm_type == TMTypes.EXIT]
+        elif first_half or second_half:
+            half = element.l / 2
+            maps = element.get_section_tms(
+                half, start_l=half if second_half else 0., first_order_only=not use_second_order,
+            )
+        else:
+            maps = element.first_order_tms
+
+        for tm in maps:
+            params = tm.get_params(energy)
+            length = tm.length if tm.delta_length is None else tm.delta_length
+            tensor = params.get_rotated_T() if use_second_order else zero_tensor
+            yield _MapStep(params.B, params.get_rotated_R(), tensor, length)
+            energy += tm.get_delta_e()
+
+
 class MagneticLattice:
     """
     Represents a magnetic lattice, which is a sequence of elements defining a beamline.
 
     Args:
-        sequence (list): A list of elements forming the lattice.
-        start (Element, optional): The first element of the lattice. If `None`, the lattice starts with the
-            first element of the sequence. Defaults to `None`.
-        stop (Element, optional): The last element of the lattice. If `None`, the lattice stops with the
-            last element of the sequence. Defaults to `None`.
+        sequence: A possibly nested iterable of beamline elements.
+        start: First included element or explicit observation. Defaults to
+            the entrance of the first element in the flattened sequence.
+        stop: Last included element or explicit observation. Defaults to
+            the exit of the last element. For example, ``start=q.entrance,
+            stop=q.centre`` selects the first half of a uniform quadrupole.
+            See ``get_sequence_part`` for the supported centre cuts.
         method (dict, optional): A dictionary specifying the tracking method for the lattice. If no method is provided,
             `TransferMap` is used as the global default for all elements. Specific methods for individual elements
             can also be set. Defaults to `None`.
@@ -207,10 +363,30 @@ class MagneticLattice:
           [Small Useful Features](https://nbviewer.org/github/ocelot-collab/ocelot/blob/dev/demos/ipython_tutorials/small_useful_features.ipynb).
     """
 
-    def __init__(self, sequence, start: E | None = None, stop: E | None = None, method=None):
+    # lattice_transfer_map() attaches these coefficients on request.
+    B: _FloatArray
+    R: _FloatArray
+    T: _FloatArray
+    T_sym: _FloatArray
+
+    def __init__(
+        self,
+        sequence: _Cell,
+        start: _Boundary = None,
+        stop: _Boundary = None,
+        method: dict[_MethodKey, _MethodValue] | _LegacyMethod | None = None,
+    ) -> None:
+        """Flatten a beamline and select a range before configuring its maps.
+
+        Plain boundaries include both elements. An explicit observation
+        selects its face in the original sequence. See ``get_sequence_part``
+        for the restrictions on standalone half elements. For example,
+        ``MagneticLattice(cell, start=q.exit, stop=screen.entrance)`` excludes
+        both boundary elements. Pass ``method={}`` to keep existing methods.
+        """
         if method is None:
-            method = {'global': TransferMap}
-        if isinstance(method, dict):
+            self.method = {'global': TransferMap}
+        elif isinstance(method, dict):
             self.method = method
         else:
             self.method = method.to_dict()
@@ -235,26 +411,55 @@ class MagneticLattice:
     def totalLen(self):
         return sum([e.l for e in self.sequence])
 
-    def find_element_indices(self, element: E) -> List[int]:
-        """Return all sequence indices containing ``element`` by identity.
+    def find_element_indices(self, element: OpticElement | Observation) -> list[int]:
+        """Find placements by identity or by an explicit observation selector.
 
         The same element instance may intentionally occur more than once in a
-        lattice.  Element IDs and physics parameters are not used here because
-        neither is required to be unique.
+        lattice. Only an observation constructed with a string matches by ID.
+        For example, in ``[d, q, d]``, ``lat.find_element_indices(d)`` returns
+        ``[0, 2]`` and ``lat.find_element_indices(d.exit(occurrence=1))``
+        returns ``[2]``. An unmatched object returns an empty list. An invalid
+        explicit occurrence or absolute index raises ``ValueError``.
         """
+        if isinstance(element, Observation) and element.occurrence is not None:
+            return [self.resolve_element_index(element)]
+        return self._matching_indices(element)
 
-        return [index for index, candidate in enumerate(self.sequence) if candidate is element]
+    def _matching_indices(self, element: OpticElement | Observation) -> list[int]:
+        """Find all candidate sequence indices before applying an occurrence.
 
-    def resolve_element_index(self, element: E, occurrence: int | None = None) -> int:
+        An integer inside an observation addresses the full sequence. Only a
+        string selector requests ID matching. Object references always use
+        identity, even when multiple objects carry the same ID.
+        """
+        selector = element
+        if isinstance(element, Observation):
+            selector = element.element
+            if isinstance(selector, str):
+                return [i for i, candidate in enumerate(self.sequence) if candidate.id == selector]
+            if isinstance(selector, (int, np.integer)):
+                if selector >= len(self.sequence):
+                    raise ValueError(f"Observation index {selector} is out of range for {len(self.sequence)} elements.")
+                return [int(selector)]
+        return [index for index, candidate in enumerate(self.sequence) if candidate is selector]
+
+    def resolve_element_index(self, element: OpticElement | Observation, occurrence: int | None = None) -> int:
         """Resolve an element instance to one unambiguous sequence index.
 
         Parameters
         ----------
         element
-            Element instance to locate by identity.
+            Element instance to locate by identity, or an observation.
         occurrence
-            Zero-based occurrence among identity matches.  If omitted, the
-            element must occur exactly once.
+            Zero-based occurrence among matching objects or IDs. If omitted,
+            the selector must identify exactly one position.
+
+        Returns
+        -------
+        int
+            Absolute index in the flattened sequence. For example, for
+            ``[d, q, d]``, ``lat.resolve_element_index(d, occurrence=1)``
+            and ``lat.resolve_element_index(d.exit(occurrence=1))`` both give 2.
 
         Raises
         ------
@@ -265,8 +470,14 @@ class MagneticLattice:
             If ``occurrence`` is not an integer or ``None``.
         """
 
-        indices = self.find_element_indices(element)
-        element_id = getattr(element, "id", repr(element))
+        if isinstance(element, Observation):
+            if occurrence is not None and (element.occurrence is not None or
+                                           isinstance(element.element, (int, np.integer))):
+                raise ValueError("An occurrence or absolute index has already been specified.")
+            if element.occurrence is not None:
+                occurrence = element.occurrence
+        indices = self._matching_indices(element)
+        element_id = getattr(element, "id", element)
 
         if not indices:
             raise ValueError(f"Element '{element_id}' is not present in lattice.sequence.")
@@ -275,7 +486,7 @@ class MagneticLattice:
             if len(indices) > 1:
                 raise ValueError(
                     f"Element '{element_id}' appears {len(indices)} times in lattice.sequence "
-                    f"at indices {indices}. The element instance does not identify a unique "
+                    f"at indices {indices}. The selector does not identify a unique "
                     "lattice occurrence; pass an occurrence where supported or use distinct "
                     "element instances."
                 )
@@ -290,43 +501,117 @@ class MagneticLattice:
             )
         return indices[int(occurrence)]
 
-    def get_sequence_part(self, start: E | None, stop: E | None):
-        """
-        Return a sub-sequence of elements from `start` to `stop` (inclusive).
-        Raises a ValueError if either element is absent or repeated, or if
-        `stop` precedes `start`.
+    def resolve_observation(
+        self, value: OpticElement | Observation, default_face: Face = "exit",
+    ) -> ResolvedObservation:
+        """Resolve an element or observation to a unique lattice position.
 
         Parameters
         ----------
-        start : Element or None
-            Element where the subsequence starts. If None, starts from the beginning.
-        stop : Element or None
-            Element where the subsequence ends. If None, continues to the end.
+        value
+            Plain element or explicit face such as ``d.exit(occurrence=1)``.
+        default_face
+            Face to use for a plain element. An explicit face takes priority.
 
         Returns
         -------
-        list
-            Sub-list of elements from start to stop (inclusive).
+        tuple of int and str
+            Absolute sequence index and face. For a zero-length element the
+            centre resolves to the exit. For example, given ``[d, q, d]``,
+            ``lat.resolve_observation(d.exit(occurrence=1))`` returns
+            ``(2, "exit")``.
+
+        Raises
+        ------
+        ValueError
+            The selector is missing or ambiguous, the face is invalid, or the
+            centre of a thick lumped Matrix has no defined interior map.
         """
-        seq = self.sequence
-        if len(seq) == 0:
+        index = self.resolve_element_index(value)
+        face = value.face if isinstance(value, Observation) else default_face
+        if face == "centre":
+            element = self.sequence[index]
+            if element.l == 0:
+                face = "exit"
+            elif isinstance(element, Matrix):
+                raise ValueError(f"Cannot resolve the centre of thick Matrix '{element.id}' without an interior map.")
+        elif face not in ("entrance", "exit"):
+            raise ValueError(f"Unknown face {face!r}. Expected entrance, centre or exit.")
+        return index, face
+
+    def _resolve_range(
+        self, start: _Boundary, stop: _Boundary,
+    ) -> tuple[ResolvedObservation, ResolvedObservation]:
+        """Return ordered transport endpoints, including bare elements in full.
+
+        Omitted endpoints select the outer lattice boundaries. Compare sequence
+        indices and faces so crossing a zero-length lens is a nonempty interval.
+        A reversed range raises ``ValueError`` even if both endpoints share s.
+        """
+        if not self.sequence:
             raise ValueError("No elements in sequence.")
-
-        id1 = self.resolve_element_index(start) if start is not None else 0
-        id2 = self.resolve_element_index(stop) if stop is not None else len(seq) - 1
-
-        # --- new check: ensure stop is after start ---
-        if id2 < id1:
+        first: ResolvedObservation = (0, "entrance") if start is None else self.resolve_observation(start, "entrance")
+        last: ResolvedObservation = (len(self.sequence) - 1, "exit") if stop is None else self.resolve_observation(stop)
+        if position_key(last) < position_key(first):
             s_id = getattr(start, "id", start)
             e_id = getattr(stop, "id", stop)
             raise ValueError(
                 f"Invalid range: stop element '{e_id}' appears before start element '{s_id}' "
-                f"in the lattice sequence (indices {id1}>{id2})."
+                f"in the lattice sequence ({first} to {last})."
             )
+        return first, last
 
-        return seq[id1:id2 + 1]  # inclusive
+    def _section_bounds(self, start: _Boundary, stop: _Boundary) -> _SectionBounds:
+        """Convert a pair of faces to a Python slice and two optional centre cuts.
 
-    def update_transfer_maps(self):
+        Starting at an exit skips the start element. Stopping at an entrance
+        excludes the stop element. A centre keeps the element in the slice,
+        with a flag indicating which half to traverse.
+        """
+        first, last = self._resolve_range(start, stop)
+        start_index, start_face = first
+        stop_index, stop_face = last
+        if first == last:
+            return _SectionBounds(start_index, start_index, False, False)
+        begin = start_index + 1 if start_face == "exit" else start_index
+        end = stop_index if stop_face == "entrance" else stop_index + 1
+        return _SectionBounds(begin, end, start_face == "centre", stop_face == "centre")
+
+    def get_sequence_part(self, start: _Boundary, stop: _Boundary) -> list[OpticElement]:
+        """Return the selected elements, including both plain endpoints.
+
+        A start at an exit skips that element. A stop at an entrance excludes
+        it. A centre cut returns an independent half-length copy for a drift,
+        quadrupole, sextupole, octupole, solenoid or corrector with a uniform
+        field. Other elements retain their identity. Use ``transfer_maps`` for
+        a centre cut that cannot be represented by a standalone element.
+
+        Examples
+        --------
+        >>> import ocelot as ocl
+        >>> d = ocl.Drift(l=2.)
+        >>> q = ocl.Quadrupole(l=0.4, k1=1.)
+        >>> lat = ocl.MagneticLattice([d, q, d])
+        >>> section = lat.get_sequence_part(q.centre, d.entrance(occurrence=1))
+        >>> [element.l for element in section]
+        [0.2]
+        """
+        begin, end, from_centre, to_centre = self._section_bounds(start, stop)
+        selected = self.sequence[begin:end]
+        if from_centre:
+            selected[0] = _half_element(selected[0])
+        if to_centre:
+            selected[-1] = _half_element(selected[-1])
+        return selected
+
+    def update_transfer_maps(self) -> MagneticLattice:
+        """Apply each configured tracking method and return this lattice.
+
+        A family override takes precedence over the global default. The
+        integer ``nkick`` entry configures KickTM and cannot act as a method.
+        For example, after changing ``lat.method[Quadrupole]``, call
+        ``lat.update_transfer_maps()`` before tracking the new configuration.
+        """
         for i, element in enumerate(self.sequence):
             # TODO: This belongs to the Element Undulator
             if element.__class__.__name__ == "Undulator":
@@ -341,9 +626,11 @@ class MagneticLattice:
                 tm_class_type = self.method.get('global')
                 source = "global"
             if tm_class_type:
+                if isinstance(tm_class_type, int):
+                    raise TypeError("A tracking method must be a transformation class.")
                 params = {}
                 if tm_class_type is KickTM and element._is_declared_tm(KickTM) and "nkick" in self.method:
-                    params = {**element._kwargs, "nkick": self.method["nkick"]}
+                    params = {**element._kwargs, "nkick": self.method.get("nkick")}
                 element.set_tm(tm_class_type, request_source=source, **params)
 
             _logger.debug(f"update: {','.join([tm.__class__.__name__ for tm in element.tms])}")
@@ -360,10 +647,11 @@ class MagneticLattice:
 
         return self.find_indices_by_predicate(lambda elem: isinstance(elem, element))
 
-    def find_indices_by_predicate(self, predicate: Callable[[Element], bool]) -> List[int]:
-        """Get indices using some callable function.  Function should
-        take one argument, an element of the sequence, and return
-        either True or False.
+    def find_indices_by_predicate(self, predicate: Callable[[OpticElement], bool]) -> list[int]:
+        """Return sequence indices for which the element predicate is true.
+
+        For example, ``lat.find_indices_by_predicate(lambda e: e.l == 0)``
+        selects all thin elements, including repeated placements.
         """
         return [index for (index, element) in enumerate(self.sequence) if predicate(element)]
 
@@ -410,46 +698,168 @@ class MagneticLattice:
         LatticeIO.save_lattice(self, twiss0=twiss0, file_name=file_name, remove_rep_drifts=remove_rep_drifts,
                                power_supply=power_supply)
 
-    def transfer_maps(self, energy, output_at_each_step: bool = False, start: E | None = None,
-                      stop: E | None = None):
-        """
-        Calculates the zero, first- and second-order transfer maps for the lattice.
+    def design_transfer_matrix(
+        self, entrance_energy: float, start: _Boundary = None, stop: _Boundary = None,
+    ) -> _FloatArray:
+        """Return the 6 × 6 first-order design matrix between two positions.
 
-        B is the exit orbit of the element maps for zero input at the start of
-        the selected segment. R and T are the linear and quadratic coefficients
-        for perturbations of that input. This composes the polynomial maps exposed
-        by each element (quadratic for SecondTM, first-order design maps otherwise).
-        To linearize a kick or field tracker along its actual orbit, use
-        twiss(..., reference_orbit=particle).
-        If `output_at_each_step` is set to `True`, it also returns the intermediate transfer maps after each element.
+        Parameters
+        ----------
+        entrance_energy
+            Reference energy in GeV at the lattice entrance. Upstream RF
+            sections advance it to the selected start.
+        start, stop
+            Observations, plain elements, or ``None`` for the outer lattice
+            boundaries. A plain start denotes its entrance and a plain stop
+            denotes its exit.
 
-        :param start: (Element, optional): Element from which to start the transfer map calculation. Defaults to beginning.
-        :param stop: Element at which to stop the transfer map calculation. Defaults to end.
-        :param energy: the initial electron beam energy [GeV]
-        :param output_at_each_step: [Bs], [Rs], [Ts], [S] return three list of matrices [Bs], [Rs], [Ts] after each element in the line
-                                    and [S] position at the end of each transfer map.
-        :return: B, R, T - matrices OR [Bs], [Rs], [Ts], [S] if output_at_each_step = True
+        Returns
+        -------
+        numpy.ndarray
+            Matrix acting on columns ordered as (x, px, y, py, tau, p).
+            Identical resolved faces give the identity. Passing the same
+            plain element twice includes that element in full.
+            The first-order design maps
+            follow ordinary Twiss propagation even with SecondTM tracking.
+            Use ``transfer_maps`` for feed-down from upstream steering.
+
+        Raises
+        ------
+        ValueError
+            A boundary cannot be resolved, the stop precedes the start,
+            or a singular partial map prevents starting at a centre.
+
+        Examples
+        --------
+        >>> import ocelot as ocl
+        >>> d = ocl.Drift(l=2.)
+        >>> lat = ocl.MagneticLattice([d, d])
+        >>> r = lat.design_transfer_matrix(entrance_energy=1., start=d.exit(occurrence=0),
+        ...                               stop=d.centre(occurrence=1))
+        >>> float(r[0, 1])
+        1.0
         """
-        sequence = self.get_sequence_part(start, stop)
-        return self._transfer_maps(sequence, energy, np.zeros((6, 1)), output_at_each_step)
+        begin, end, from_centre, to_centre = self._section_bounds(start, stop)
+        matrix = np.eye(6)
+        if begin == end:
+            return matrix
+        energy = entrance_energy
+        for element in self.sequence[:begin]:
+            for tm in element.first_order_tms:
+                energy += tm.get_delta_e()
+        if from_centre:
+            element = self.sequence[begin]
+            energy += TransferMap.from_element(element.element, delta_l=element.l / 2).get_delta_e()
+        steps = _map_steps(self.sequence[begin:end], energy, from_centre=from_centre,
+                           to_centre=to_centre, design=True)
+        for step in steps:
+            matrix = step.linear @ matrix
+        return matrix
+
+    @overload
+    def transfer_maps(
+        self, energy: float, output_at_each_step: Literal[False] = False,
+        start: _Boundary = None, stop: _Boundary = None,
+    ) -> _TransferMaps: ...
+
+    @overload
+    def transfer_maps(
+        self, energy: float, output_at_each_step: Literal[True],
+        start: _Boundary = None, stop: _Boundary = None,
+    ) -> _TransferHistory: ...
+
+    @overload
+    def transfer_maps(
+        self, energy: float, output_at_each_step: bool,
+        start: _Boundary = None, stop: _Boundary = None,
+    ) -> _TransferMaps | _TransferHistory: ...
+
+    def transfer_maps(
+        self, energy: float, output_at_each_step: bool = False,
+        start: _Boundary = None, stop: _Boundary = None,
+    ) -> _TransferMaps | _TransferHistory:
+        """Compose the polynomial transport through a lattice section.
+
+        Parameters
+        ----------
+        energy
+            Reference energy in GeV **at the selected start**. Include any
+            upstream energy gain, including the first half of a cavity
+            when starting at its centre.
+        output_at_each_step
+            Collect cumulative maps after every body and edge, in beam order.
+        start, stop
+            Explicit faces or plain elements. A plain start means entrance,
+            a plain stop means exit. Omitted boundaries select the full line.
+
+        Returns
+        -------
+        tuple
+            By default ``(B, R, T)`` has array shapes (6, 1), (6, 6) and
+            (6, 6, 6). B is the output for zero input, R the Jacobian and T
+            the quadratic coefficient. Identical resolved faces give zero,
+            identity and zero respectively. For example, ``start=q, stop=q``
+            includes all of ``q``, while ``start=q.exit, stop=q.exit`` is empty.
+            With ``output_at_each_step=True``, return
+            four parallel lists ``(Bs, Rs, Ts, s)`` with distances in metres
+            from the selected start. Several steps can have the same s.
+
+        Notes
+        -----
+        SecondTM includes feed-down from offsets generated inside the range.
+        Other methods expose first-order design maps here. A partial quadratic
+        map describes the requested slice. Composing truncated slices can
+        differ from applying a single full nonlinear map. To linearize the
+        active tracker about a trajectory, use ``twiss(..., reference_orbit=particle)``.
+
+        Examples
+        --------
+        >>> import ocelot as ocl
+        >>> q = ocl.Quadrupole(l=0.4, k1=1.2)
+        >>> d = ocl.Drift(l=1.)
+        >>> lat = ocl.MagneticLattice([q, d])
+        >>> B, R, T = lat.transfer_maps(energy=1., start=q.exit, stop=d.centre)
+        >>> R.shape
+        (6, 6)
+        >>> Bs, Rs, Ts, s = lat.transfer_maps(1., True, q.centre, d.exit)
+        >>> s
+        [0.2, 1.2]
+        """
+        begin, end, from_centre, to_centre = self._section_bounds(start, stop)
+        return self._transfer_maps(self.sequence[begin:end], energy, np.zeros((6, 1)), output_at_each_step,
+                                   from_centre=from_centre, to_centre=to_centre)
 
     @staticmethod
-    def _transfer_maps(sequence, energy, entrance_orbit, output_at_each_step=False):
-        """Expand the exit coordinates in deviations from the given entrance orbit."""
+    def _transfer_maps(
+        sequence: Sequence[OpticElement],
+        energy: float,
+        entrance_orbit: _FloatArray,
+        output_at_each_step: bool = False,
+        *,
+        from_centre: bool = False,
+        to_centre: bool = False,
+    ) -> _TransferMaps | _TransferHistory:
+        """Expand exit coordinates in deviations from a chosen entrance orbit.
+
+        The public calculation starts with a zero (6, 1) column. Lattice
+        merging supplies the incoming offset from earlier maps. Composition
+        evaluates each downstream Jacobian at the current orbit, preserving
+        second-order feed-down. Energy is local to the start in GeV, and
+        cumulative distances in metres start at zero for this section.
+        """
         Ra = np.eye(6)
         Ta = np.zeros((6, 6, 6))
         Ba = entrance_orbit
         Bs, Rs, Ts, S = [], [], [], []
         s_pos = 0.
-        E = energy
-        for elem in sequence:
-            for Rb, Bb, Tb, tm in zip(elem.R(E), elem.B(E), elem.T(E), elem.tms):
-                Ba, Ra, Ta = transfer_maps_mult(Ba, Ra, Ta, Bb, Rb, Tb)
-                E += tm.get_delta_e()
+        steps = _map_steps(sequence, energy, from_centre=from_centre, to_centre=to_centre, design=False)
+        for step in steps:
+            Ba, Ra, Ta = transfer_maps_mult(Ba, Ra, Ta, step.offset, step.linear, step.quadratic)
+            if output_at_each_step:
                 Bs.append(Ba)
                 Rs.append(Ra)
                 Ts.append(Ta)
-                s_pos += tm.length
+                s_pos += step.length
                 S.append(s_pos)
         if output_at_each_step:
             return Bs, Rs, Ts, S
@@ -619,13 +1029,23 @@ class MagneticLattice:
         return to_longlist_convention(mid_phys), to_longlist_convention(end_phys)
 
 
-    def print_sequence(self, start: E | None = None, stop: E | None = None):
-        sequence = self.get_sequence_part(start, stop)
+    def print_sequence(self, start: _Boundary = None, stop: _Boundary = None) -> list[str]:
+        """Return a table of element IDs, traversed lengths and local positions.
+
+        Distances are in metres from the chosen start. The first string is
+        the header. Each subsequent row describes one traversed element.
+        For example, ``lat.print_sequence(start=q.centre, stop=b.exit)``
+        shows half of the quadrupole and the complete bend.
+        """
+        begin, end, from_centre, to_centre = self._section_bounds(start, stop)
         lines = ["{:<17} {:<15} {:<10} {:<10}".format('id', 'length', 'start', 'end') ]
         s = 0.
-        for elem in sequence:
-            line = "{:<17} {:<15} {:<10} {:<10}".format(elem.id, np.round(elem.l, 4), np.round(s, 4), np.round(s + elem.l, 4))
-            s += elem.l
+        for i in range(begin, end):
+            elem = self.sequence[i]
+            partial = (i == begin and from_centre) or (i == end - 1 and to_centre)
+            length = elem.l / 2 if partial else elem.l
+            line = "{:<17} {:<15} {:<10} {:<10}".format(elem.id, np.round(length, 4), np.round(s, 4), np.round(s + length, 4))
+            s += length
             lines.append(line)
         return lines
 

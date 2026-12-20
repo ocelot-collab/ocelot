@@ -4,6 +4,7 @@ from typing import List, Type
 import numpy as np
 
 from ocelot.cpbd.elements.element import Element
+from ocelot.cpbd.observation import Observation
 from ocelot.cpbd.transformations.transformation import Transformation, TMTypes
 from ocelot.cpbd.transformations.second_order import SecondTM
 from ocelot.cpbd.transformations.transfer_map import TransferMap
@@ -56,7 +57,7 @@ class OpticElement:
     >>> q.R(energy=1.0)  # Get R-matrix
     """
 
-    default_tm = TransferMap
+    default_tm: type[Transformation] = TransferMap
     supported_tms = None
 
     __is_init = False  # needed to disable __getattr__ and __setattr__ until __init__ is executed
@@ -100,6 +101,38 @@ class OpticElement:
         )
         self._activate_tm(requested_tm, **params)
         self.__is_init = True  # needed to disable __getattr__ and __setattr__ in __init__ phase. Do not add new attributes after.
+
+    @property
+    def entrance(self) -> Observation:
+        """Return the observation immediately before the first element map.
+
+        For a bend, this is upstream of the entrance edge. For example,
+        ``lat.transfer_maps(energy=1.0, stop=bend.entrance)`` excludes the
+        bend and both edges. Use ``bend.entrance(occurrence=1)`` to select
+        the second placement of the same object.
+        """
+        return Observation(self, "entrance")
+
+    @property
+    def centre(self) -> Observation:
+        """Return the observation after the entrance edge and half the body.
+
+        For example, ``twiss(lat, seed, observations=[q.centre])`` samples
+        the quadrupole halfway along its length. A thin element's centre
+        is its exit. A thick ``Matrix`` has no defined interior transport,
+        so the lattice raises ``ValueError`` when resolving its centre.
+        """
+        return Observation(self, "centre")
+
+    @property
+    def exit(self) -> Observation:
+        """Return the observation immediately after the final element map.
+
+        For example, ``lat.transfer_maps(energy=1.0, start=bend.exit)``
+        begins downstream of the exit edge and upstream of any subsequent
+        thin elements at the same longitudinal coordinate.
+        """
+        return Observation(self, "exit")
 
     def __setstate__(self, state):
         # Older pickles kept seeded roll errors on the wrapper. Their cached
@@ -239,7 +272,7 @@ class OpticElement:
             E += tm.get_delta_e()
         return res
 
-    def __init_tms(self, tm: Transformation, **params):
+    def __init_tms(self, tm: type[Transformation], **params: object) -> None:
         """
         Initialize active transformations.
 
@@ -350,9 +383,9 @@ class OpticElement:
         for tm in self.tms:
             tm.map_function(X, energy)
 
-    def set_tm(self, tm: Transformation, request_source: str = "explicit", **params):
+    def set_tm(self, tm: type[Transformation], request_source: str = "explicit", **params: object) -> None:
         """
-        Set the active tracking method for the wrapper.
+        Set the active transformation class, for example ``q.set_tm(SecondTM)``.
 
         Declared support is expected to be buildable. Explicit undeclared
         requests are treated as errors, while ``request_source='global'``
@@ -366,28 +399,49 @@ class OpticElement:
                 self._kwargs = new_kwargs
             else:
                 self._activate_tm(requested_tm, **self._kwargs)
-            for tm in self.tms:
-                tm._clean_cashed_values()
+            for transformation in self.tms:
+                transformation._clean_cashed_values()
 
-    def get_section_tms(self, delta_l: float, start_l: float = 0.0, ignore_edges=False, first_order_only=False) -> List[Transformation]:
-        """
-        Build transformations for a section of the element.
+    def get_section_tms(
+        self,
+        delta_l: float,
+        start_l: float = 0.0,
+        ignore_edges: bool = False,
+        first_order_only: bool = False,
+    ) -> list[Transformation]:
+        """Build the transformations traversed by a slice of this element.
 
-        Current edge semantics are intentionally preserved:
-        - a slice starting at 0 includes ``ENTRANCE``
-        - a slice ending at ``l`` includes ``EXIT``
-        - the main body is rebuilt for the requested ``delta_l``
-        - copied edge maps are not rescaled
+        Parameters
+        ----------
+        delta_l
+            Distance to propagate in metres, measured from ``start_l``.
+        start_l
+            Distance from the element entrance in metres.
+        ignore_edges
+            Omit both edge maps even if the slice reaches the corresponding face.
+        first_order_only
+            Use first-order design maps. The default uses the active tracking
+            method without changing the method stored on the element.
+
+        Returns
+        -------
+        list of Transformation
+            Maps in propagation order. A slice starting at zero includes the
+            entrance edge. A slice ending at the element length includes the
+            exit edge. Only the body map is shortened.
+
+        Examples
+        --------
+        ``bend.get_section_tms(bend.l / 2, first_order_only=True)`` gives
+        the design maps from the entrance through the centre of a bend.
         """
-        # Build only the maps needed for a slice through the element. For edge
-        # elements this preserves the current CPBD convention:
-        # ENTRANCE -> MAIN(slice) -> EXIT.
         tm_list = []
         total_length = self.element.l
-        # Distances are in metres. A relative tolerance can move an interior
-        # optics sample across a thin exit kick in a long magnet.
-        at_exit = start_l + delta_l >= total_length - 1e-12
-        if start_l < 1e-10:
+        # Cap the absolute edge tolerances for very short elements so their
+        # centres never round to an edge. Keep existing caps on long magnets.
+        tolerance = abs(total_length) * 1e-6
+        at_exit = start_l + delta_l >= total_length - min(1e-12, tolerance)
+        if start_l == 0. or start_l < min(1e-10, tolerance):
             if self.element.has_edge and not ignore_edges:
                 tm = self.get_tm(TMTypes.ENTRANCE, first_order_only)
                 tm_list.append(copy(tm))

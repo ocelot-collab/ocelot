@@ -3,7 +3,7 @@ __author__ = 'Sergey'
 
 from copy import deepcopy
 import pandas as pd
-from typing import Iterable, Literal, TypeVar
+from typing import Callable, Iterable, Literal, TypeAlias, TypeVar
 import numpy as np
 import logging
 
@@ -14,6 +14,7 @@ from ocelot.cpbd.transformations.second_order import SecondTM
 from ocelot.cpbd.beam import Particle, Twiss, twiss_iterable_to_df
 from ocelot.cpbd.elements.optic_element import OpticElement
 from ocelot.cpbd.magnetic_lattice import MagneticLattice
+from ocelot.cpbd.observation import Face, Observation, ResolvedObservation
 
 logger = logging.getLogger(__name__)
 
@@ -41,29 +42,70 @@ class UnstableLatticeError(RuntimeError):
         )
 
 
-def lattice_transfer_map(lattice, energy):
-    """
-    Function calculates transfer maps, the first and second orders (R, T), for the whole lattice.
-    Second order matrices are attached to lattice object:
-    lattice.T_sym - symmetric second order matrix
-    lattice.T - second order matrix
-    lattice.R - linear R matrix
+def lattice_transfer_map(
+    lattice: MagneticLattice,
+    energy: float,
+    start: OpticElement | Observation | None = None,
+    stop: OpticElement | Observation | None = None,
+) -> np.ndarray:
+    """Return the 6 × 6 linear part of the polynomial map over a lattice section.
 
-    :param lattice: MagneticLattice
-    :param energy: the initial electron beam energy [GeV]
-    :return: R - matrix
-    """
-    Ba, Ra, Ta = lattice.transfer_maps(energy)
+    Supply ``energy`` in GeV at the selected start. Plain elements select the
+    entrance of ``start`` and the exit of ``stop``. Omitted boundaries extend
+    the section to the corresponding end of the lattice.
 
-    # TODO: Adding Attributes at runtime should be avoided
-    lattice.T_sym = Ta
-    lattice.T = Ta #unsym_matrix(deepcopy(Ta))
-    lattice.R = Ra
-    lattice.B = Ba
-    return Ra
+    This wrapper stores the section's offset, matrix and quadratic tensor
+    on ``lattice.B``, ``lattice.R``, ``lattice.T`` and ``lattice.T_sym``.
+    Steering into a nonlinear element can change the linear coefficient
+    when using ``SecondTM``. For first-order design optics with energy at
+    the lattice entrance, use `MagneticLattice.design_transfer_matrix`.
+
+    Examples
+    --------
+    >>> import ocelot as ocl
+    >>> d = ocl.Drift(l=2.)
+    >>> lat = ocl.MagneticLattice([d])
+    >>> r = ocl.lattice_transfer_map(lat, energy=1., start=d.centre, stop=d.exit)
+    >>> float(r[0, 1])
+    1.0
+    """
+    offset, matrix, tensor = lattice.transfer_maps(energy, start=start, stop=stop)
+    lattice.T_sym = tensor
+    lattice.T = tensor
+    lattice.R = matrix
+    lattice.B = offset
+    return matrix
 
 
 _TraceObject = TypeVar("_TraceObject", Particle, Twiss)
+_Observations: TypeAlias = Iterable[Observation | OpticElement] | Observation | OpticElement
+_Attachment: TypeAlias = bool | Iterable[OpticElement] | None
+
+
+def _resolve_observations(
+    lattice: MagneticLattice,
+    observations: _Observations | None,
+    n_points: int | None,
+    attach2elem: _Attachment,
+) -> list[ResolvedObservation] | None:
+    """Convert each request to a sequence index and face before propagation.
+
+    Preserve order and duplicates. An empty list requests no samples, whereas
+    ``None`` retains the ordinary map or distance grid. Reject incompatible
+    sampling modes before any element can be modified.
+    """
+    if observations is None:
+        return None
+    if n_points is not None:
+        raise ValueError("observations and nPoints cannot be combined")
+    attachment_disabled = attach2elem is None or (
+        isinstance(attach2elem, (bool, np.bool_)) and not attach2elem
+    )
+    if not attachment_disabled:
+        raise ValueError("observations and attach2elem cannot be combined")
+    if isinstance(observations, (Observation, OpticElement)):
+        observations = [observations]
+    return [lattice.resolve_observation(value) for value in observations]
 
 
 def _continue_design_phase(point: Twiss, previous: Twiss, element: OpticElement, energy: float) -> None:
@@ -83,14 +125,132 @@ def _continue_design_phase(point: Twiss, previous: Twiss, element: OpticElement,
     point.muy += turns[1] * 2 * np.pi
 
 
-def trace_z(lattice: MagneticLattice, obj0: _TraceObject, z_array: Iterable[float]) -> list[_TraceObject]:
-    """Sample first-order design transport at distances from the entrance [m].
+def _phase_probes(element: OpticElement, length: float) -> Iterable[float]:
+    """Return interior distances [m] from the entrance of a hard-edge magnet.
 
-    At zero return the supplied entrance state. At a downstream boundary,
-    report the state after the exit face and all thin elements there. Preserve
-    the input object and the order of the requested positions.
+    A focusing plane in a quadrupole or bend can complete a full oscillation
+    over ``length`` [m]. In that case, keep probe intervals shorter than half
+    the shortest oscillation wavelength so phase wrapping is detectable.
+    Short sections need no extra map evaluations.
     """
-    positions = list(z_array)
+    if not length:
+        return ()
+    k1 = getattr(element.element, "k1", 0.)
+    curvature = element.angle / element.l
+    max_focusing = max(k1 + curvature**2, -k1)
+    phase_squared = max_focusing * length**2
+    if phase_squared < (2 * np.pi)**2:
+        return ()
+    divisions = int(np.sqrt(phase_squared) / np.pi) + 1
+    return np.linspace(0., length, divisions + 1)[1:-1]
+
+
+def _resolve_design_phase(point: Twiss, entrance: Twiss, element: OpticElement, length: float) -> None:
+    """Restore full phase turns in ``point.mux`` and ``point.muy`` [rad] in place.
+
+    ``point`` already contains the design optics at ``length`` [m] from the
+    element entrance. Each interior probe starts from the same ``entrance``.
+    Only the phase is continued, and only across uncoupled transport.
+    """
+    previous = entrance
+    for z in _phase_probes(element, length):
+        partial = entrance
+        for tm in element.get_section_tms(z, first_order_only=True):
+            partial = tm * partial
+        _continue_design_phase(partial, previous, element, entrance.E)
+        previous = partial
+    if previous is not entrance:
+        _continue_design_phase(point, previous, element, entrance.E)
+
+
+def _design_at_face(element: OpticElement, entrance: _TraceObject, face: Face) -> _TraceObject:
+    """Return an independent design Twiss or Particle at a resolved face.
+
+    The supplied state precedes the entrance edge. The centre includes the
+    entrance edge and half the body. The exit includes all maps. The lattice
+    resolver has already mapped a thin element's centre to its exit.
+    """
+    if face == "entrance":
+        point = deepcopy(entrance)
+    else:
+        if face == "centre":
+            length = element.l / 2
+            maps = element.get_section_tms(length, first_order_only=True)
+        else:
+            length = element.l
+            maps = element.first_order_tms
+        # A Particle is advanced in place, whereas each Twiss map returns a new object.
+        point = deepcopy(entrance) if isinstance(entrance, Particle) else entrance
+        for tm in maps:
+            point = tm * point
+        if isinstance(point, Twiss):
+            _resolve_design_phase(point, entrance, element, length)
+    point.id = element.id
+    return point
+
+
+def _trace_observations(
+    lattice: MagneticLattice,
+    obj: _TraceObject,
+    positions: list[ResolvedObservation],
+    advance: Callable[[OpticElement, _TraceObject, Face], _TraceObject] = _design_at_face,
+) -> list[_TraceObject]:
+    """Return independent samples in request order from one forward traversal.
+
+    Keying by sequence index and face distinguishes thin elements at the
+    same longitudinal position. ``advance`` evaluates a centre or exit from
+    the entrance state. Only the exit advances the state of the main trace.
+    """
+    requested = set(positions)
+    last_index = max((index for index, _ in requested), default=-1)
+    samples: dict[ResolvedObservation, _TraceObject] = {}
+    for index in range(last_index + 1):
+        element = lattice.sequence[index]
+        if (index, "entrance") in requested:
+            samples[index, "entrance"] = _design_at_face(element, obj, "entrance")
+        if (index, "centre") in requested:
+            samples[index, "centre"] = advance(element, obj, "centre")
+        if index < last_index or (index, "exit") in requested:
+            # Always advance from the element entrance, including when a centre
+            # was sampled. An RF body split into two halves can change the map.
+            obj = advance(element, obj, "exit")
+            if (index, "exit") in requested:
+                samples[index, "exit"] = obj
+    return [deepcopy(samples[key]) for key in positions]
+
+
+def trace_z(
+    lattice: MagneticLattice,
+    obj0: _TraceObject,
+    z_array: Iterable[float] | _Observations,
+) -> list[_TraceObject]:
+    """Sample design transport at distances from the entrance [m] or element faces.
+
+    Numerical positions are relative to the lattice entrance. At zero the
+    result is the supplied entrance state. At a downstream boundary it is
+    the state after the exit face and all thin elements there.
+
+    To distinguish thin elements, supply faces instead of distances. A
+    plain element selects its exit. Mixing distances and faces raises
+    ``TypeError``. The output contains one copy per request, in input order,
+    with the same type and longitudinal origin as ``obj0``.
+
+    Examples
+    --------
+    >>> import ocelot as ocl
+    >>> from ocelot.cpbd.optics import trace_z
+    >>> kick = ocl.Hcor(angle=0.001)
+    >>> lat = ocl.MagneticLattice([kick])
+    >>> before, after = trace_z(lat, ocl.Particle(E=1.), [kick.entrance, kick.exit])
+    >>> float(after.px - before.px)
+    0.001
+    """
+    positions = [z_array] if isinstance(z_array, (Observation, OpticElement)) else list(z_array)
+    faces = [z for z in positions if isinstance(z, (Observation, OpticElement))]
+    if faces:
+        if len(faces) != len(positions):
+            raise TypeError("trace_z expects either distances or element observations")
+        return trace_obj(lattice, obj0, observations=faces)
     samples = [None] * len(positions)
     entrance = deepcopy(obj0)
     previous_partial = None
@@ -127,36 +287,33 @@ def trace_z(lattice: MagneticLattice, obj0: _TraceObject, z_array: Iterable[floa
     return samples
 
 
-def _resolve_attachment_targets(lattice, attach2elem):
-    """Return unique ``(element, sequence_index)`` attachment targets."""
+def _resolve_attachment_targets(
+    lattice: MagneticLattice,
+    attach2elem: _Attachment,
+) -> list[tuple[OpticElement, int]]:
+    """Resolve the elements that will receive an exit sample in ``elem.tws``.
 
-    if attach2elem is None or attach2elem is False:
+    Each target must be a unique object in the lattice. Validate all targets
+    before assignment to avoid partial changes if any position is ambiguous.
+    An observation is a position and cannot hold a result.
+    """
+    if attach2elem is None:
         return []
-
-    if attach2elem is True:
-        requested = []
-        seen = set()
-        for element in lattice.sequence:
-            identity = id(element)
-            if identity not in seen:
-                requested.append(element)
-                seen.add(identity)
+    if isinstance(attach2elem, (bool, np.bool_)):
+        if not attach2elem:
+            return []
+        requested = lattice.sequence
     else:
-        if isinstance(attach2elem, (bool, np.bool_)):
-            if not attach2elem:
-                return []
-            requested = list(lattice.sequence)
-        else:
-            try:
-                requested = list(attach2elem)
-            except TypeError as exc:
-                raise TypeError(
-                    "attach2elem must be a bool or an iterable of element instances"
-                ) from exc
+        try:
+            requested = list(attach2elem)
+        except TypeError as exc:
+            raise TypeError("attach2elem must be a bool or an iterable of element instances") from exc
 
     targets = []
     seen = set()
     for element in requested:
+        if isinstance(element, Observation):
+            raise ValueError("attach2elem expects element instances. Use observations= to sample faces.")
         identity = id(element)
         if identity in seen:
             continue
@@ -166,11 +323,36 @@ def _resolve_attachment_targets(lattice, attach2elem):
     return targets
 
 
-def trace_obj(lattice, obj, nPoints=None, attach2elem=False):
+def trace_obj(
+    lattice: MagneticLattice,
+    obj: _TraceObject,
+    nPoints: int | None = None,
+    attach2elem: _Attachment = False,
+    *,
+    observations: _Observations | None = None,
+) -> list[_TraceObject]:
+    """Propagate a Twiss or Particle through the first-order design maps.
+
+    By default the returned list includes ``obj`` at the entrance and the
+    result of each map. In this mode ``attach2elem`` can store exit states
+    on selected unique elements. Use ``nPoints`` for a uniform grid or
+    ``observations`` for independent samples at specific element faces.
+    Explicit observations preserve the input order and use the entrance
+    energy [GeV] and position [m] of ``obj``.
+
+    Examples
+    --------
+    >>> import ocelot as ocl
+    >>> from ocelot.cpbd.optics import trace_obj
+    >>> d = ocl.Drift(l=2.)
+    >>> lat = ocl.MagneticLattice([d, d])
+    >>> point, = trace_obj(lat, ocl.Particle(E=1.), observations=d.centre(occurrence=1))
+    >>> float(point.s)
+    3.0
     """
-    track object through the lattice
-    obj must be Twiss or Particle
-    """
+    positions = _resolve_observations(lattice, observations, nPoints, attach2elem)
+    if positions is not None:
+        return _trace_observations(lattice, obj, positions)
 
     attachment_targets = _resolve_attachment_targets(lattice, attach2elem)
     if attachment_targets and nPoints is not None:
@@ -275,6 +457,7 @@ def twiss(
     attach2elem: bool | Iterable[OpticElement] | None = False,
     *,
     reference_orbit: Particle | None = None,
+    observations: _Observations | None = None,
 ) -> list[Twiss] | pd.DataFrame:
     """Propagate entrance Twiss parameters through a beamline.
 
@@ -290,7 +473,9 @@ def twiss(
     In an uncoupled line, ``mux`` and ``muy`` are the Courant–Snyder phase
     advances [rad]. A single map determines phase modulo 2π. To resolve
     multiple oscillations inside a long focusing element, request enough
-    samples that consecutive phases advance by less than 2π.
+    samples that consecutive phases advance by less than 2π. With explicit
+    observations, whole turns in uncoupled quadrupoles and bends are resolved
+    internally. Arbitrary lumped maps only supply a phase modulo 2π.
     To obtain normal-mode phases in a coupled ring, use
     :func:`periodic_twiss` with ``reference_orbit="closed"``.
 
@@ -315,24 +500,46 @@ def twiss(
     :param reference_orbit: ``None`` for design optics. Pass ``Particle()`` for
                             a zero launch at ``tws0.E`` [GeV], or, for example,
                             ``Particle(x=1e-3)`` for a 1 mm horizontal launch.
+    :param observations: an element face or iterable of faces, for example
+                         ``[q1.entrance, d.centre(occurrence=1), q2.exit]``.
+                         A plain element selects its exit. Returns independent
+                         samples in request order, including duplicates. Use
+                         with ``nPoints=None`` and ``attach2elem=False``.
     :return: list of Twiss samples, or a DataFrame. At every sample,
              ``xx = beta_x * emit_x`` and ``yy = beta_y * emit_y`` are the
              betatron beam variances [m²]. With a particle launch,
              ``x, xp, y, yp, tau, p`` give the tracked orbit.
+
+    Examples
+    --------
+    Sample a quadrupole and the second occurrence of a shared drift.
+
+    >>> import ocelot as ocl
+    >>> d = ocl.Drift(l=1.)
+    >>> q = ocl.Quadrupole(l=.5, k1=1.)
+    >>> line = ocl.MagneticLattice([d, q, d])
+    >>> seed = ocl.Twiss(E=1., beta_x=2., beta_y=4.)
+    >>> where = [q.entrance, q.centre, q.exit, d.centre(occurrence=1)]
+    >>> [float(t.s) for t in ocl.twiss(line, seed, observations=where)]
+    [1.0, 1.25, 1.5, 2.0]
     """
+    positions = _resolve_observations(lattice, observations, nPoints, attach2elem)
     attachment_targets = _resolve_attachment_targets(lattice, attach2elem)
     if attachment_targets and nPoints is not None:
         raise ValueError("attach2elem requires nPoints=None so element exits are available")
 
     entrance_twiss = _prepare_entrance_twiss(tws0, reference_orbit)
 
-    if reference_orbit is None:
+    if reference_orbit is None and positions is not None:
+        twiss_list = _trace_observations(lattice, entrance_twiss, positions)
+    elif reference_orbit is None:
         attachment_elements = [element for element, _index in attachment_targets]
         twiss_list = trace_obj(lattice, entrance_twiss, nPoints, attachment_elements)
     else:
         from ocelot.cpbd.orbit_optics import trace_orbit_optics
 
-        twiss_list = trace_orbit_optics(lattice, entrance_twiss, nPoints, attachment_targets)
+        twiss_list = trace_orbit_optics(lattice, entrance_twiss, nPoints, attachment_targets,
+                                        observations=positions)
 
     if return_df:
         twiss_list = twiss_iterable_to_df(twiss_list)
@@ -348,6 +555,7 @@ def periodic_twiss(
     attach2elem: bool | Iterable[OpticElement] | None = False,
     *,
     reference_orbit: Particle | Literal["closed"] | None = None,
+    observations: _Observations | None = None,
 ) -> list[Twiss] | pd.DataFrame:
     """Match the entrance optics to one turn and propagate it around the ring.
 
@@ -374,6 +582,11 @@ def periodic_twiss(
                             start the orbit search at zero or pass a
                             ``Particle`` to set the transverse starting guess,
                             entrance ``tau`` [m] and ``p = (E-E0)/(p0*c)``.
+    :param observations: sample explicit element faces as in :func:`twiss`.
+                         The periodic solution still uses the entire ring.
+    :param nPoints: number of samples on a uniform grid. Omit for explicit faces.
+    :param return_df: return one DataFrame row per requested sample.
+    :param attach2elem: store exit states on unique elements using the default grid.
     :return: Twiss samples along the ring. Sampling, DataFrame output and
              element attachment follow :func:`twiss`. In closed-orbit optics,
              ``mux`` and ``muy`` [rad] follow the phases of the horizontal and
@@ -386,16 +599,31 @@ def periodic_twiss(
     ValueError
         If the design one-turn matrix couples the planes, or the requested
         closed orbit or its symplectic transverse normal modes cannot be found.
+
+    Examples
+    --------
+    Evaluate matched optics at the two quadrupole centres of a FODO cell.
+
+    >>> import ocelot as ocl
+    >>> qf = ocl.Quadrupole(l=.25, k1=1.8)
+    >>> qd = ocl.Quadrupole(l=.25, k1=-1.7)
+    >>> d = ocl.Drift(l=.7)
+    >>> ring = ocl.MagneticLattice([qf, d, qd, d])
+    >>> focus, defocus = ocl.periodic_twiss(ring, observations=[qf.centre, qd.centre])
+    >>> float(focus.s), float(defocus.s)
+    (0.125, 1.075)
     """
 
     if reference_orbit is not None:
         from ocelot.cpbd.orbit_optics import closed_orbit_optics, trace_orbit_optics
 
+        positions = _resolve_observations(lattice, observations, nPoints, attach2elem)
         targets = _resolve_attachment_targets(lattice, attach2elem)
         if targets and nPoints is not None:
             raise ValueError("attach2elem requires nPoints=None so element exits are available")
         matched_twiss, modes = closed_orbit_optics(lattice, tws0, reference_orbit)
-        samples = trace_orbit_optics(lattice, matched_twiss, nPoints, targets, modes)
+        samples = trace_orbit_optics(lattice, matched_twiss, nPoints, targets, modes,
+                                     observations=positions)
         return twiss_iterable_to_df(samples) if return_df else samples
 
     matched_twiss = lattice.periodic_twiss(tws=tws0)
@@ -405,6 +633,7 @@ def periodic_twiss(
         nPoints=nPoints,
         return_df=return_df,
         attach2elem=attach2elem,
+        observations=observations,
     )
 
 

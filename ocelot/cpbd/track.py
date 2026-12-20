@@ -8,7 +8,7 @@ import copy
 import logging
 from time import time
 import multiprocessing as mp
-from typing import Union, List, Tuple, Optional, Any, Iterable, Mapping
+from typing import Union, List, Tuple, Optional, Any, Iterable, Mapping, Sequence
 
 from scipy.stats import truncnorm
 import pandas as pd
@@ -19,6 +19,7 @@ from ocelot.cpbd.optics import _CoupledDesignOpticsError, periodic_twiss, twiss
 from ocelot.cpbd.beam import Particle, ParticleArray, Twiss, get_envelope, twiss_iterable_to_df
 from ocelot.cpbd.errors import _sample_alignment_errors, apply_alignment_errors, create_copy
 from ocelot.cpbd.magnetic_lattice import MagneticLattice
+from ocelot.cpbd.observation import Observation
 from ocelot.cpbd.elements import Drift, Marker
 from ocelot.cpbd.io import is_an_mpi_process, ParameterScanFile
 from ocelot.cpbd.physics_proc import CopyBeam
@@ -584,39 +585,43 @@ def update_effective_beta(beam, lat):
 
 
 class ParameterScanner:
-    """A class for performing parameter scans (multiple calls to track with some
-    different input ParticleArray or other variation (e.g. a dipole angle, a
-    PhysProc hyperparameter---anything modifiable from a Navigator instance).
+    """Track a set of input beams or navigator configurations.
 
-    :param navigator: The base Navigator instance to be used for the tracking.  Any
-    modifications can be done in prepare_navigator.
-    :type Navigator:
-    :param parameter_values: The list of values to be passed to prepare_navigator
-    and also written to the output file.
-    :param parray0: ParticleArray or list of ParticleArray instances to be used as
-    input for the tracking.  If an iterable of insstances is provided, it must be
-    equal in length to parameter_values.
-    :param parameter_name: Optional metadata to be written to the outputfile
-    providing the name of the written parameter_values.
-    :param markers: List of Marker instances.
+    :param navigator: Template copied for each job by ``prepare_navigator``.
+    :param parameter_values: Values passed to that method and saved with the results.
+    :param parray0: One initial beam or a sequence with one beam per value.
+    :param parameter_name: Name of the scanned parameter in the output file.
+    :param markers: Markers or observations where copies of the beam are saved.
+        The marker ID or observation label names each output dataset.
 
+    Examples
+    --------
+    Record both sides of the second placement of a shared lens.
+
+    .. code-block:: python
+
+        from ocelot.cpbd.track import ParameterScanner
+
+        points = [lens.entrance(occurrence=1), lens.exit(occurrence=1)]
+        scanner = ParameterScanner(nav, [1., 2.], [beam1, beam2], markers=points)
+        scanner.scan("beams.h5")
     """
     # For now user should ensure nprocesses is not great than number of jobs in mpi
     # case.  otherwise empty output groups are made.
     def __init__(self,
                  navigator: Navigator,
-                 parameter_values: Iterable[Any],
-                 parray0: Union[ParticleArray, Iterable[ParticleArray]],
+                 parameter_values: Sequence[Any] | np.ndarray,
+                 parray0: ParticleArray | Sequence[ParticleArray],
                  parameter_name: str = "parameter",
-                 markers: Optional[Iterable[Marker]] = None,
-                 ):
+                 markers: Iterable[Marker | Observation] | None = None,
+                 ) -> None:
+        """Store the scan inputs and check that each job has an initial beam."""
         self.navigator = navigator
         self.parameter_values = parameter_values
         self.parray0 = parray0
         self.parameter_name = parameter_name
-        self.markers = markers
-        if self.markers is None:
-            self.markers = []
+        # Used both to schedule copies and to create the matching output datasets.
+        self.markers = [] if markers is None else list(markers)
 
         # If an iterable of input is provided.
         if (not isinstance(self.parray0, ParticleArray)
@@ -642,15 +647,18 @@ class ParameterScanner:
         self._attach_dump_processes_to_markers(navigators)
         return navigators, parray0s
 
-    def _attach_dump_processes_to_markers(self, navigators: Iterable[Navigator]):
-        sequence = self.navigator.lat.sequence
-        marker_locations = [sequence.index(m) for m in self.markers]
+    def _attach_dump_processes_to_markers(self, navigators: Iterable[Navigator]) -> None:
+        """Register a beam snapshot at every requested location in each job.
+
+        Resolve markers in the original sequence by identity before mapping
+        their indices and explicit faces onto each copied navigator.
+        """
+        markers = [(marker, self.navigator.lat.resolve_element_index(marker)) for marker in self.markers]
         for navi in navigators:
-            sequence = navi.lat.sequence
-            for i in marker_locations:
-                marker = sequence[i]
-                process = CopyBeam(marker.id)
-                navi.add_physics_proc(process, marker, marker)
+            for marker, index in markers:
+                location = (Observation(index, marker.face) if isinstance(marker, Observation)
+                            else navi.lat.sequence[index])
+                navi.add_physics_proc(CopyBeam(marker.id), location, location)
 
     def prepare_track_payloads(self, navigators, parray0s):
         payloads = []

@@ -20,8 +20,9 @@ print(result.success, result.merit)
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypedDict, TypeVar, Unpack
 
 import numpy as np
 from scipy.optimize import OptimizeResult, least_squares, minimize
@@ -29,7 +30,21 @@ from scipy.optimize import OptimizeResult, least_squares, minimize
 from ocelot.cpbd.beam import Twiss
 from ocelot.cpbd.beam_params import radiation_integrals
 from ocelot.cpbd.elements.optic_element import OpticElement
-from ocelot.cpbd.optics import UnstableLatticeError
+from ocelot.cpbd.magnetic_lattice import MagneticLattice
+from ocelot.cpbd.observation import Face, Observation, ResolvedObservation
+from ocelot.cpbd.optics import UnstableLatticeError, _design_at_face, _resolve_design_phase
+
+_Location = OpticElement | Observation
+
+
+class _TargetOptions(TypedDict, total=False):
+    """Optional arguments forwarded by a location target to :class:`Target`."""
+
+    name: str | None
+    weight: float
+    tol: float
+    active: bool
+    tag: str
 
 
 def _as_float(value: Any, name: str) -> float:
@@ -159,6 +174,11 @@ class MatchState:
     and on every solver residual evaluation during :meth:`MatchProblem.solve`.
     It is not persistent across iterations.
 
+    Plain element queries retain the matcher's local origin. Explicit faces
+    preserve the seed's position and phase offsets, as in
+    ``twiss(..., observations=...)``. Mixed two-point targets use that same
+    origin at both ends.
+
     Attributes
     ----------
     lat:
@@ -187,22 +207,74 @@ class MatchState:
         Value: corresponding 6x6 ``R`` matrix.
     """
 
-    lat: Any
+    lat: MagneticLattice
     twiss_start: Twiss
     twiss_by_element: Dict[OpticElement, Twiss]
     twiss_sequence: List[Twiss]
     twiss_end: Twiss
     failed: bool = False
     failure_reason: str = ""
-    _r_cache: Dict[Tuple[OpticElement, OpticElement], np.ndarray] = field(default_factory=dict)
+    _r_cache: Dict[Tuple[_Location | None, _Location | None], np.ndarray] = field(default_factory=dict)
+    _boundaries: List[Twiss] = field(default_factory=list, repr=False)
+    _face_cache: dict[ResolvedObservation, Twiss] = field(default_factory=dict, repr=False)
 
-    def twiss_at(self, element: OpticElement, occurrence: int | None = None) -> Twiss:
-        """Return exit Twiss at one lattice occurrence of ``element``.
+    def _at_position(self, index: int, face: Face) -> Twiss:
+        """Return design optics for a resolved zero-based index and face.
 
-        ``occurrence`` is zero-based among repeated appearances of the same
-        object. If it is omitted, the element must occur exactly once.
+        Boundary zero holds the entrance seed. Boundary ``i + 1`` holds
+        the exit of element ``i``. Extend the cache only as far as the
+        requested face, recovering the seed's position in metres and the
+        cumulative phases in radians from the local matcher trace. Compute
+        centres directly from their element entrances so that sampling a
+        centre never changes downstream propagation.
+        """
+        if index >= len(self.twiss_sequence):
+            raise ValueError(
+                f"Twiss at lattice index {index} is unavailable because propagation "
+                "did not reach that element."
+            )
+        if not self._boundaries:
+            self._boundaries.append(self.twiss_start)
+        # Ordinary matcher exits use a local origin and a single phase turn
+        # per map. Keep them intact for existing targets and objectives.
+        boundary_index = index + 1 if face == "exit" else index
+        while len(self._boundaries) <= boundary_index:
+            i = len(self._boundaries) - 1
+            element = self.lat.sequence[i]
+            local_entrance = self.twiss_sequence[i - 1] if i else self.twiss_start
+            entrance = self._boundaries[-1]
+            point = copy(self.twiss_sequence[i])
+            point.id = element.id
+            point.s += entrance.s - local_entrance.s
+            point.mux += entrance.mux - local_entrance.mux
+            point.muy += entrance.muy - local_entrance.muy
+            _resolve_design_phase(point, entrance, element, element.l)
+            self._boundaries.append(point)
+        if face == "exit":
+            return self._boundaries[boundary_index]
+        if (index, face) not in self._face_cache:
+            self._face_cache[index, face] = _design_at_face(
+                self.lat.sequence[index], self._boundaries[index], face
+            )
+        return self._face_cache[index, face]
+
+    def twiss_at(self, element: _Location, occurrence: int | None = None) -> Twiss:
+        """Return Twiss at an explicit face or at a plain element's exit.
+
+        An observation preserves the seed's position in metres and phases
+        in radians. A plain element uses the matcher's local origin.
+        Supply a zero-based ``occurrence`` on the observation or as a
+        separate argument. Missing or ambiguous elements raise ``ValueError``.
+
+        For example, ``state.twiss_at(q.centre(occurrence=1)).beta_x``
+        gives the horizontal beta in metres at the second placement of ``q``.
         """
 
+        if isinstance(element, Observation):
+            if occurrence is not None:
+                index = self.lat.resolve_element_index(element, occurrence=occurrence)
+                element = Observation(index, element.face)
+            return self._at_position(*self.lat.resolve_observation(element))
         index = self.lat.resolve_element_index(element, occurrence=occurrence)
         if index >= len(self.twiss_sequence):
             raise ValueError(
@@ -211,8 +283,14 @@ class MatchState:
             )
         return self.twiss_sequence[index]
 
-    def twisses_at(self, element: OpticElement) -> List[Twiss]:
-        """Return exit Twiss values for every occurrence of ``element``."""
+    def twisses_at(self, element: _Location) -> list[Twiss]:
+        """Return the matching Twiss samples in lattice order.
+
+        A plain element selects all exits of the same object. An explicit
+        observation selects its face and can restrict the matches to a
+        single occurrence. For example, ``state.twisses_at(q.entrance)``
+        returns the entrance optics at each placement of ``q``.
+        """
 
         indices = self.lat.find_element_indices(element)
         if not indices:
@@ -221,28 +299,69 @@ class MatchState:
             )
         if indices[-1] >= len(self.twiss_sequence):
             raise ValueError("Twiss values are unavailable for one or more element occurrences.")
+        if isinstance(element, Observation):
+            return [self.twiss_at(Observation(index, element.face)) for index in indices]
         return [self.twiss_sequence[index] for index in indices]
 
-    def r_matrix(self, start: OpticElement, end: OpticElement) -> np.ndarray:
-        """Return cached (or lazily computed) transfer matrix between elements.
+    def _twiss_pair(
+        self,
+        start: _Location | None,
+        end: _Location | None,
+        *,
+        phase_advance: bool = False,
+    ) -> tuple[Twiss, Twiss]:
+        """Return two samples with the same position and phase origins.
 
-        This avoids repeated ``lat.transfer_maps`` calls when several targets
-        or objectives request the same ``R`` block in one evaluation. Both
-        boundary elements are included, and the reference energy is taken at
-        the entrance of ``start``, including any upstream energy gain.
+        Phase advance requires a forward range and defaults to the start
+        entrance and end exit. Signed differences allow reversed order and
+        default to two exits. ``None`` selects a lattice boundary. When
+        either endpoint is explicit, both use the absolute observation cache.
+        """
+        explicit = isinstance(start, Observation) or isinstance(end, Observation)
+        if phase_advance:
+            first, last = self.lat._resolve_range(start, end)
+            if explicit:
+                return self._at_position(*first), self._at_position(*last)
+            start_index, end_index = first[0], last[0]
+            if end_index >= len(self.twiss_sequence):
+                raise ValueError("Twiss propagation did not reach the end element")
+            entrance = self.twiss_start if start_index == 0 else self.twiss_sequence[start_index - 1]
+            return entrance, self.twiss_sequence[end_index]
+
+        if explicit:
+            first = (0, "entrance") if start is None else self.lat.resolve_observation(start)
+            last = (len(self.lat.sequence) - 1, "exit") if end is None else self.lat.resolve_observation(end)
+            return self._at_position(*first), self._at_position(*last)
+        return (self.twiss_start if start is None else self.twiss_at(start),
+                self.twiss_end if end is None else self.twiss_at(end))
+
+    def r_matrix(self, start: _Location | None, end: _Location | None) -> np.ndarray:
+        """Return the cached 6 by 6 linear part of the selected polynomial map.
+
+        Plain boundaries include the entire first and last elements.
+        An observation selects its exact face. ``None`` selects the lattice
+        boundary. The reference energy in GeV at the selected start includes
+        upstream acceleration. As in ``lat.transfer_maps``, second-order maps
+        can contribute linear focusing when the orbit is displaced.
+
+        For example, ``state.r_matrix(q.centre, screen.entrance)[0, 1]``
+        gives R12 in metres from the quadrupole centre to the screen.
         """
 
         key = (start, end)
         if key not in self._r_cache:
-            start_index = 0 if start is None else self.lat.resolve_element_index(start)
-            if start_index > len(self.twiss_sequence):
-                raise ValueError(
-                    f"Entrance energy at lattice index {start_index} is unavailable "
-                    "because propagation did not reach the preceding element."
-                )
-            energy = self.twiss_start.E if start_index == 0 else self.twiss_sequence[start_index - 1].E
-            _b, r_mat, _t = self.lat.transfer_maps(energy=energy, start=start, stop=end)
-            self._r_cache[key] = r_mat
+            if isinstance(start, Observation):
+                energy = self.twiss_at(start).E
+            else:
+                start_index = 0 if start is None else self.lat.resolve_element_index(start)
+                if start_index > len(self.twiss_sequence):
+                    raise ValueError(
+                        f"Entrance energy at lattice index {start_index} is unavailable "
+                        "because propagation did not reach the preceding element."
+                    )
+                energy = self.twiss_start.E if start_index == 0 else self.twiss_sequence[start_index - 1].E
+            _, matrix, _ = self.lat.transfer_maps(energy=energy, start=start, stop=end)
+            self._r_cache[key] = matrix
         return self._r_cache[key]
 
 
@@ -463,12 +582,17 @@ class TwissTarget(Target):
 
     def __init__(
         self,
-        element: OpticElement,
+        element: _Location,
         quantity: str,
         value: float,
         relation: str = "==",
-        **kwargs: Any,
-    ):
+        **kwargs: Unpack[_TargetOptions],
+    ) -> None:
+        """Set a scalar Twiss condition at an observation or a plain exit.
+
+        Use the native units of ``quantity`` for ``value`` and ``tol``, for example
+        ``TwissTarget(q.centre, "beta_x", 5., tol=.01)`` for a 5 m beta.
+        """
         super().__init__(**kwargs)
         self.element = element
         self.quantity = quantity
@@ -505,21 +629,27 @@ class TwissTarget(Target):
 class TwissDifferenceTarget(Target):
     """Target difference of one Twiss quantity between two elements.
 
-    For phase quantities (``mux``, ``muy``), ``wrap_phase=True`` treats exit-to-exit
-    differences modulo ``2*pi`` for equality constraints. For an inclusive
-    entrance-of-start to exit-of-end phase target, use ``PhaseAdvanceTarget``.
+    Plain elements select exits. For phase quantities (``mux``, ``muy``),
+    ``wrap_phase=True`` treats differences modulo ``2*pi`` for equality
+    constraints. Use explicit observations to select other faces.
     """
 
     def __init__(
         self,
-        start: OpticElement,
-        end: OpticElement,
+        start: _Location,
+        end: _Location,
         quantity: str,
         value: float,
         relation: str = "==",
         wrap_phase: bool = False,
-        **kwargs: Any,
-    ):
+        **kwargs: Unpack[_TargetOptions],
+    ) -> None:
+        """Constrain the signed difference from ``start`` to ``end``.
+
+        Use the units of ``quantity`` for ``value``. For example,
+        ``TwissDifferenceTarget(q.entrance, q.exit, "mux", 0.4)`` sets a
+        phase difference of 0.4 rad. Set ``wrap_phase`` to compare modulo 2π.
+        """
         super().__init__(**kwargs)
         self.start = start
         self.end = end
@@ -529,8 +659,10 @@ class TwissDifferenceTarget(Target):
         self.wrap_phase = bool(wrap_phase)
 
     def _actual(self, state: MatchState) -> float:
-        v0 = float(getattr(state.twiss_at(self.start), self.quantity))
-        v1 = float(getattr(state.twiss_at(self.end), self.quantity))
+        """Return end minus start in the native units of the requested quantity."""
+        start, end = state._twiss_pair(self.start, self.end)
+        v0 = float(getattr(start, self.quantity))
+        v1 = float(getattr(end, self.quantity))
         return v1 - v0
 
     def residuals(self, state: MatchState) -> np.ndarray:
@@ -577,12 +709,18 @@ class TwissPeriodicityTarget(Target):
     def __init__(
         self,
         quantity: str,
-        start: Optional[OpticElement] = None,
-        end: Optional[OpticElement] = None,
+        start: Optional[_Location] = None,
+        end: Optional[_Location] = None,
         relation: str = "==",
         wrap_phase: bool = False,
-        **kwargs: Any,
-    ):
+        **kwargs: Unpack[_TargetOptions],
+    ) -> None:
+        """Set an equality or inequality on the difference of two samples.
+
+        For example, ``TwissPeriodicityTarget("beta_x", q.entrance, q.exit)``
+        asks for equal horizontal beta values in metres at the two faces.
+        Omitted endpoints use the lattice entrance and exit.
+        """
         super().__init__(**kwargs)
         self.quantity = quantity
         self.start = start
@@ -590,19 +728,11 @@ class TwissPeriodicityTarget(Target):
         self.relation = relation
         self.wrap_phase = bool(wrap_phase)
 
-    def _start_twiss(self, state: MatchState) -> Twiss:
-        if self.start is None:
-            return state.twiss_start
-        return state.twiss_at(self.start)
-
-    def _end_twiss(self, state: MatchState) -> Twiss:
-        if self.end is None:
-            return state.twiss_end
-        return state.twiss_at(self.end)
-
     def _actual(self, state: MatchState) -> float:
-        v0 = float(getattr(self._start_twiss(state), self.quantity))
-        v1 = float(getattr(self._end_twiss(state), self.quantity))
+        """Return the signed mismatch between the sampled endpoint quantities."""
+        start, end = state._twiss_pair(self.start, self.end)
+        v0 = float(getattr(start, self.quantity))
+        v1 = float(getattr(end, self.quantity))
         return v1 - v0
 
     def residuals(self, state: MatchState) -> np.ndarray:
@@ -616,8 +746,8 @@ class TwissPeriodicityTarget(Target):
         return np.array([r], dtype=float)
 
     def report(self, state: MatchState) -> TargetReport:
-        start_tw = self._start_twiss(state)
-        end_tw = self._end_twiss(state)
+        """Report endpoint values, their signed difference and the tolerance check."""
+        start_tw, end_tw = state._twiss_pair(self.start, self.end)
         actual_start = float(getattr(start_tw, self.quantity))
         actual_end = float(getattr(end_tw, self.quantity))
         r = float(self.residuals(state)[0])
@@ -685,30 +815,29 @@ class GlobalTwissTarget(Target):
 
 
 class PhaseAdvanceTarget(Target):
-    """Target propagated Twiss phase from entrance of start to exit of end.
+    """Target propagated Twiss phase between two lattice locations.
 
-    Both boundary elements are included. The phase depends on the propagated
-    entrance Twiss.
+    Plain boundary elements are included in full. An observation selects
+    a specific face. The phase depends on the propagated entrance Twiss.
     """
 
     def __init__(
         self,
-        start: Optional[OpticElement],
-        end: Optional[OpticElement],
+        start: Optional[_Location],
+        end: Optional[_Location],
         plane: str,
         value: float,
         periodicity: float = 2.0 * np.pi,
-        **kwargs: Any,
-    ):
-        """
-        Target phase advance within a lattice section between start and end elements.
+        **kwargs: Unpack[_TargetOptions],
+    ) -> None:
+        """Set a phase advance in radians between two ordered positions.
 
         Parameters
         ----------
-        start : OpticElement or None
-            The starting element, whose entrance Twiss defines the initial phase.
-        end : OpticElement or None
-            The ending element, whose exit Twiss defines the final phase.
+        start : OpticElement, Observation or None
+            Starting face. A plain element selects its entrance.
+        end : OpticElement, Observation or None
+            Ending face. A plain element selects its exit.
         plane : str
             The transverse plane, either "x" or "y".
         value : float
@@ -718,8 +847,12 @@ class PhaseAdvanceTarget(Target):
             when phases separated by half a turn should be equivalent.
 
         Each boundary must identify a unique lattice occurrence. Repeated
-        elements inside the section are allowed. ``start=end`` includes the
-        entire element. ``None`` selects the corresponding lattice boundary.
+        elements inside the section are allowed. Using the same plain element
+        twice includes it in full. Identical observations give zero advance.
+        ``None`` selects the corresponding lattice boundary.
+
+        For example, ``PhaseAdvanceTarget(q.centre, d.exit, "x", np.pi / 2)``
+        requests a horizontal phase advance of a quarter turn.
         """
         super().__init__(**kwargs)
         plane = str(plane).strip().lower()
@@ -745,26 +878,10 @@ class PhaseAdvanceTarget(Target):
         self.periodicity = periodicity
 
     def _actual(self, state: MatchState) -> float:
-        if not state.lat.sequence:
-            raise ValueError("No elements in sequence.")
-        start_index = (
-            0 if self.start is None else state.lat.resolve_element_index(self.start)
-        )
-        end_index = (
-            len(state.lat.sequence) - 1
-            if self.end is None else state.lat.resolve_element_index(self.end)
-        )
-        if end_index < start_index:
-            raise ValueError("Phase advance end element appears before start element")
-        if end_index >= len(state.twiss_sequence):
-            raise ValueError(
-                "Twiss values are unavailable because propagation did not reach the end element"
-            )
-        entrance = (
-            state.twiss_start if start_index == 0 else state.twiss_sequence[start_index - 1]
-        )
-        v0 = float(getattr(entrance, f"mu{self.plane}"))
-        v1 = float(getattr(state.twiss_sequence[end_index], f"mu{self.plane}"))
+        """Return the propagated phase advance in radians before periodic wrapping."""
+        start, end = state._twiss_pair(self.start, self.end, phase_advance=True)
+        v0 = float(getattr(start, f"mu{self.plane}"))
+        v1 = float(getattr(end, f"mu{self.plane}"))
         return v1 - v0
 
     def residuals(self, state: MatchState) -> np.ndarray:
@@ -803,14 +920,20 @@ class RMatrixElementTarget(Target):
 
     def __init__(
         self,
-        start: OpticElement,
-        end: OpticElement,
+        start: _Location,
+        end: _Location,
         i: int,
         j: int,
         value: float,
         relation: str = "==",
-        **kwargs: Any,
-    ):
+        **kwargs: Unpack[_TargetOptions],
+    ) -> None:
+        """Select one entry of the polynomial transport matrix.
+
+        Indices are zero-based in (x, px, y, py, tau, p) order. For example,
+        ``RMatrixElementTarget(q.exit, screen.entrance, 0, 1, 2.)`` sets
+        the horizontal R12 target to 2 m.
+        """
         super().__init__(**kwargs)
         self.start = start
         self.end = end
@@ -854,13 +977,19 @@ class RMatrixBlockTarget(Target):
 
     def __init__(
         self,
-        start: OpticElement,
-        end: OpticElement,
+        start: _Location,
+        end: _Location,
         target_matrix: np.ndarray,
         rows: Optional[Sequence[int]] = None,
         cols: Optional[Sequence[int]] = None,
-        **kwargs: Any,
-    ):
+        **kwargs: Unpack[_TargetOptions],
+    ) -> None:
+        """Select a submatrix of the polynomial transport matrix.
+
+        Pass zero-based row and column indices for a custom block.
+        For example, ``RMatrixBlockTarget(q.exit, screen.entrance, np.eye(2))``
+        asks for identity transport in the horizontal plane.
+        """
         super().__init__(**kwargs)
         self.start = start
         self.end = end
@@ -962,6 +1091,10 @@ class MatchResult:
     optimize_result: OptimizeResult
 
 
+_TargetT = TypeVar("_TargetT", bound=Target)
+_ObjectiveT = TypeVar("_ObjectiveT", bound=Objective)
+
+
 class MatchProblem:
     """Main matching problem container.
 
@@ -978,12 +1111,24 @@ class MatchProblem:
 
     def __init__(
         self,
-        lat: Any,
+        lat: MagneticLattice,
         twiss0: Twiss,
         periodic: bool = False,
-    ):
+    ) -> None:
+        """Create a matching problem with a private copy of the entrance seed.
+
+        Explicit observations inherit the seed's position in metres and
+        phases in radians. With ``periodic=True``, each trial solves for a
+        periodic entrance ellipse before evaluating its targets.
+
+        For example, ``problem = MatchProblem(lat, seed)`` followed by
+        ``problem.target_twiss(q.centre, "alpha_x", 0.)`` targets a waist
+        at the centre of ``q``.
+        """
         self.lat = lat
         self.twiss0 = Twiss(twiss0)
+        if isinstance(twiss0, Twiss):
+            self.twiss0.s, self.twiss0.mux, self.twiss0.muy = twiss0.s, twiss0.mux, twiss0.muy
         self.periodic = bool(periodic)
 
         self.variables: List[Vary] = []
@@ -1108,15 +1253,23 @@ class MatchProblem:
         return var
 
     # ---- Targets ----
-    def add_target(self, target: Target) -> Target:
-        """Register a target (constraint term)."""
+    def add_target(self, target: _TargetT) -> _TargetT:
+        """Register a constraint and return the same target instance.
+
+        For example, ``target = problem.add_target(custom_target)`` retains
+        access to the specific target's fields and methods.
+        """
 
         self.targets.append(target)
         return target
 
     # ---- Objectives ----
-    def add_objective(self, objective: Objective) -> Objective:
-        """Register an objective (minimization term)."""
+    def add_objective(self, objective: _ObjectiveT) -> _ObjectiveT:
+        """Register a minimization term and return the supplied objective.
+
+        For example, ``term = problem.add_objective(custom_objective)``
+        returns a handle to the term for later changes to its weight.
+        """
 
         self.objectives.append(objective)
         return objective
@@ -1216,7 +1369,7 @@ class MatchProblem:
 
     def target_twiss(
         self,
-        element: OpticElement,
+        element: _Location,
         quantity: str,
         value: float,
         relation: str = "==",
@@ -1226,7 +1379,15 @@ class MatchProblem:
         active: bool = True,
         tag: str = "",
     ) -> TwissTarget:
-        """Constrain one Twiss quantity at one element."""
+        """Add and return a target for one Twiss quantity at a lattice position.
+
+        A plain element selects its exit. Pass a face to select the entrance,
+        centre or a particular occurrence. Use the units of ``quantity`` for
+        ``value`` and ``tol``, e.g. metres for beta or radians for phase.
+
+        For example, ``problem.target_twiss(q.centre(occurrence=1), "beta_x", 5.)``
+        asks for a 5 m horizontal beta at the second placement of ``q``.
+        """
 
         return self.add_target(
             TwissTarget(
@@ -1244,8 +1405,8 @@ class MatchProblem:
 
     def target_twiss_delta(
         self,
-        start: OpticElement,
-        end: OpticElement,
+        start: _Location,
+        end: _Location,
         quantity: str,
         value: float,
         relation: str = "==",
@@ -1256,7 +1417,7 @@ class MatchProblem:
         active: bool = True,
         tag: str = "",
     ) -> TwissDifferenceTarget:
-        """Constrain Twiss quantity difference ``end - start``.
+        """Add and return a target for the Twiss difference ``end - start``.
 
         Parameters
         ----------
@@ -1266,8 +1427,10 @@ class MatchProblem:
             ``[-pi, pi]`` so phase-equivalent targets differing by ``2*pi`` are
             treated as equal.
 
-        This is an exit-to-exit difference. Use :meth:`target_phase_advance`
-        for an inclusive entrance-of-start to exit-of-end phase target.
+        Plain elements give an exit-to-exit difference. Pass observations
+        to select other faces. For example,
+        ``problem.target_twiss_delta(q.entrance, q.centre, "beta_x", 2.)``
+        requests a 2 m increase in horizontal beta over half of ``q``.
         """
 
         return self.add_target(
@@ -1288,8 +1451,8 @@ class MatchProblem:
 
     def target_phase_advance(
         self,
-        start: Optional[OpticElement],
-        end: Optional[OpticElement],
+        start: Optional[_Location],
+        end: Optional[_Location],
         plane: str,
         value: float,
         name: Optional[str] = None,
@@ -1300,12 +1463,13 @@ class MatchProblem:
         *,
         periodicity: float = 2.0 * np.pi,
     ) -> PhaseAdvanceTarget:
-        """Constrain propagated Twiss phase over an inclusive lattice section.
+        """Add and return a target for propagated phase over a forward section.
 
         start, end:
-            Phase is measured from the entrance of ``start`` to the exit of
-            ``end``. Each boundary must be a unique occurrence, and ``end``
-            must not precede ``start``. ``None`` selects the lattice boundary.
+            Plain elements measure phase from the entrance of ``start`` to
+            the exit of ``end``. Pass an observation to specify either face.
+            Each boundary must be unique, and ``end`` must not precede
+            ``start``. ``None`` selects the lattice boundary.
         plane:
             ``"x"`` or ``"y"``.
         value:
@@ -1313,7 +1477,10 @@ class MatchProblem:
             Twiss, which can change during optimization.
         periodicity:
             Finite positive period in radians, supplied by keyword. Defaults
-            to ``2*pi``; use ``pi`` to identify half-turn-equivalent phases.
+            to ``2*pi``. Use ``pi`` to identify half-turn-equivalent phases.
+
+        For example, ``problem.target_phase_advance(q.centre, screen.entrance,
+        "x", np.pi / 2)`` requests a quarter turn in the horizontal plane.
         """
 
         return self.add_target(
@@ -1334,8 +1501,8 @@ class MatchProblem:
     def target_periodic_twiss(
         self,
         quantity: str,
-        start: Optional[OpticElement] = None,
-        end: Optional[OpticElement] = None,
+        start: Optional[_Location] = None,
+        end: Optional[_Location] = None,
         relation: str = "==",
         wrap_phase: bool = False,
         name: Optional[str] = None,
@@ -1344,16 +1511,18 @@ class MatchProblem:
         active: bool = True,
         tag: str = "",
     ) -> TwissPeriodicityTarget:
-        """Constrain one Twiss quantity to be equal at start and end.
+        """Add and return a target for equal Twiss values at two positions.
 
         This is useful for partial periodicity, for example matching
         ``beta_x`` at the beginning and end while independently targeting
         ``beta_y`` or ``alpha_y``. It does not compute a full periodic Twiss
-        solution like ``MatchProblem(periodic=True)``; it adds an ordinary
+        solution like ``MatchProblem(periodic=True)``. It adds an ordinary
         residual target ``end - start == 0``.
 
-        If ``start`` is omitted, ``state.twiss_start`` is used. If ``end`` is
-        omitted, ``state.twiss_end`` is used.
+        Plain elements select exits. Observations select specific faces.
+        Omitted endpoints use the lattice entrance and exit respectively.
+        For example, ``problem.target_periodic_twiss("beta_x", q.entrance, q.exit)``
+        matches the horizontal beta in metres across ``q``.
         """
 
         start_name = getattr(start, "id", "twiss_start")
@@ -1401,8 +1570,8 @@ class MatchProblem:
 
     def target_rmatrix(
         self,
-        start: OpticElement,
-        end: OpticElement,
+        start: _Location,
+        end: _Location,
         i: int,
         j: int,
         value: float,
@@ -1413,7 +1582,13 @@ class MatchProblem:
         active: bool = True,
         tag: str = "",
     ) -> RMatrixElementTarget:
-        """Constrain one transfer matrix entry ``R[i, j]`` between two elements."""
+        """Add and return a target for one entry of the polynomial map's R.
+
+        Plain endpoints include both complete elements. Explicit endpoints
+        select their faces. Indices are zero-based in (x, px, y, py, tau, p)
+        order. For example, ``problem.target_rmatrix(q.exit, screen.entrance,
+        0, 1, 2.)`` requests R12 = 2 m.
+        """
 
         return self.add_target(
             RMatrixElementTarget(
@@ -1433,8 +1608,8 @@ class MatchProblem:
 
     def target_rmatrix_block(
         self,
-        start: OpticElement,
-        end: OpticElement,
+        start: _Location,
+        end: _Location,
         target_matrix: np.ndarray,
         rows: Optional[Sequence[int]] = None,
         cols: Optional[Sequence[int]] = None,
@@ -1444,7 +1619,16 @@ class MatchProblem:
         active: bool = True,
         tag: str = "",
     ) -> RMatrixBlockTarget:
-        """Constrain a selected block of transfer matrix entries."""
+        """Add and return a target for a block of the polynomial map's R.
+
+        Plain endpoints include both complete elements. Explicit endpoints
+        select their faces. Supply both ``rows`` and ``cols`` for a custom
+        block using zero-based indices. Without them, the target matrix
+        selects the leading 2, 4 or 6 coordinates according to its size.
+
+        For example, ``problem.target_rmatrix_block(q.exit, d.centre, np.eye(2))``
+        requests identity transport of the horizontal coordinates.
+        """
 
         return self.add_target(
             RMatrixBlockTarget(
@@ -1498,8 +1682,11 @@ class MatchProblem:
     def _compute_state(self) -> MatchState:
         """Build optics state for current variable values.
 
-        Twiss is propagated element-by-element through each element's first
-        order transfer maps and cached in ``MatchState``.
+        Cache one design Twiss per element exit using the local position
+        and phase origins of the original matcher. Seed the separate face
+        cache with the chosen position in metres and phases in radians.
+        A failed trial returns a state with a failure reason and any exits
+        already reached, allowing the solver to penalize that trial.
         """
 
         tw_seed = Twiss(self.twiss0)
@@ -1534,6 +1721,8 @@ class MatchProblem:
                 if element_counts[id(elem)] == 1:
                     twiss_by_element[elem] = tw
                 twiss_sequence.append(tw)
+            origin = copy(tw_seed)
+            origin.s, origin.mux, origin.muy = self.twiss0.s, self.twiss0.mux, self.twiss0.muy
             return MatchState(
                 lat=self.lat,
                 twiss_start=tw_seed,
@@ -1542,6 +1731,7 @@ class MatchProblem:
                 twiss_end=tw,
                 failed=False,
                 failure_reason="",
+                _boundaries=[origin],
             )
         except Exception as exc:
             return MatchState(

@@ -15,6 +15,7 @@ from ocelot.cpbd.coord_transform import xp_2_xxstg_mad, xxstg_2_xp_mad
 from scipy import interpolate
 import multiprocessing
 from scipy.special import exp1, k1
+from ocelot.cpbd.magnetic_lattice import MagneticLattice
 from ocelot.cpbd.physics_proc import PhysProc
 from ocelot.common.math_op import conj_sym
 from ocelot.cpbd.beam import s_to_cur, signal_to_spectrum
@@ -469,7 +470,7 @@ class LSC(PhysProc):
         res = -wa[0:nb]
         return res
 
-    def prepare(self, lat):
+    def prepare(self, lat: MagneticLattice) -> None:
         """
         Scans the lattice to create an undulator strength K(s) profile.
 
@@ -477,6 +478,10 @@ class LSC(PhysProc):
         interpolation function for the undulator K-value as a function of
         longitudinal position 's' along the beamline. This is used later by
         the `apply` method to account for LSC effects within undulators.
+        The argument of the resulting profile is the absolute distance
+        from the lattice entrance in metres. With explicit observations the
+        profile covers the selected interval, including partial end elements.
+        With plain elements it includes the entire stop element as before.
 
         Parameters
         ----------
@@ -488,16 +493,35 @@ class LSC(PhysProc):
         -------
         None
             Sets the internal `self.K_s_func` and `self._is_undul_in_beam_line`.
+
+        Examples
+        --------
+        Build the profile over the second half of an undulator.
+
+        .. code-block:: python
+
+            proc = ocl.LSC()
+            nav.add_physics_proc(proc, und.centre, und.exit)
         """
         self.check_step()
-        seq = lat.get_sequence_part(self.start_elem, self.end_elem)
+        if self._observations:
+            start, stop, from_centre, to_centre = lat._section_bounds(*self._observations)
+            seq = lat.sequence[start:stop]
+        else:
+            # Preserve the historical inclusive profile for plain boundaries.
+            from_centre = to_centre = False
+            seq = lat.get_sequence_part(self.start_elem, self.end_elem)
 
         s = []
         k = []
-
         s_current = self.s_start
-        for elem in seq:
-            s_next = s_current + elem.l
+        self._is_undul_in_beam_line = False
+        if not seq:
+            self.K_s_func = np.zeros_like
+            return
+        for i, elem in enumerate(seq):
+            half = (from_centre and i == 0) or (to_centre and i == len(seq) - 1)
+            s_next = s_current + (elem.l / 2 if half else elem.l)
             s.extend([s_current, s_next])
             if isinstance(elem, Undulator) and not (elem.Kx != 0 and elem.Ky != 0):
                 k.extend([elem.Kx + elem.Ky, elem.Kx + elem.Ky])

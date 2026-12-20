@@ -4,6 +4,7 @@ from ocelot.common.globals import lambda_C_r, m_e_GeV, ro_e, speed_of_light, q_e
 from ocelot.cpbd.beam import Twiss, global_slice_analysis, s_to_cur, get_envelope
 from ocelot.utils.acc_utils import slice_bunching
 from ocelot.cpbd.beam import ParticleArray
+from ocelot.cpbd.observation import Observation
 
 import numpy as np
 from scipy import optimize
@@ -26,6 +27,11 @@ class PhysProc:
     :attribute end_elem: -  stop element in lattice.sequence - assigned in navigator.add_physics_proc()
     :attribute z0: - current position of navigator - assigned in track.track() before p.apply()
     """
+
+    # Navigator sets the step counter and resolves explicit observations to
+    # absolute sequence indices when the process is registered.
+    counter: int
+    _observations: tuple[Observation, Observation] | None = None
 
     def __init__(self, step=1):
         self.step = step

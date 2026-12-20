@@ -7,9 +7,11 @@ import os
 import numpy as np
 
 from ocelot.cpbd.csr import CSR
-from ocelot.cpbd.physics_proc import BeamTransform, IBS, SmoothBeam
+from ocelot.cpbd.physics_proc import BeamTransform, IBS, PhysProc, SmoothBeam
 from ocelot.cpbd.sc import LSC, SpaceCharge
 from ocelot.cpbd.elements import Cavity, TDCavity
+from ocelot.cpbd.elements.optic_element import OpticElement
+from ocelot.cpbd.observation import Observation
 from ocelot.cpbd.magnetic_lattice import MagneticLattice
 from ocelot.cpbd.navi import Navigator
 from ocelot.cpbd.optics import twiss
@@ -360,9 +362,15 @@ class SectionTrack:
                         elem.v = v
                         elem.phi = phi
 
-    def init_navigator(self):
+    def init_navigator(self) -> None:
+        """Create a navigator for this section and register the enabled processes.
 
-        # init navigator
+        Set ``section.lattice`` first. Calling ``section.init_navigator()``
+        resolves all queued boundaries against that lattice, including
+        selected placements of a repeated element.
+        """
+        if self.lattice is None:
+            raise ValueError("Set the section lattice before initializing the navigator.")
         self.navigator = Navigator(self.lattice)
         self.navigator.unit_step = self.unit_step
 
@@ -389,8 +397,15 @@ class SectionTrack:
             if physics_process[0].__class__ not in [SpaceCharge, CSR, Wake, WakeKick, BeamTransform, SmoothBeam, LSC, IBS]:
                 self.navigator.add_physics_proc(physics_process[0], physics_process[1], physics_process[2])
 
-    def add_physics_process(self, physics_process, start, stop):
+    def add_physics_process(
+        self, physics_process: PhysProc, start: OpticElement | Observation, stop: OpticElement | Observation
+    ) -> None:
+        """Queue a process and its boundaries for the next ``init_navigator()``.
 
+        Plain elements denote entrances. Observations select the exact
+        placement and face. For instance, to apply a process through one
+        magnet, use ``section.add_physics_process(proc, q.entrance, q.exit)``.
+        """
         self.physics_processes_array.append([physics_process, start, stop])
 
     def read_beam_file(self):

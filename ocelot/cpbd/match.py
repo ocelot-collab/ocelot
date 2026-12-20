@@ -1,21 +1,228 @@
-import multiprocessing
-from copy import deepcopy
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from copy import copy, deepcopy
+from typing import Literal, TypeAlias, TypeVar
 
 import numpy as np
-from scipy.optimize import *
+from scipy.optimize import OptimizeResult, differential_evolution, fmin, fmin_bfgs, fmin_cg, minimize
 
 from ocelot.cpbd.beam_params import radiation_integrals
 from ocelot.cpbd.magnetic_lattice import MagneticLattice
-from ocelot.cpbd.beam import Particle, Twiss
-from ocelot.cpbd.elements import Bend, Cavity, Drift, Monitor, Quadrupole, RBend, SBend, Solenoid
-from ocelot.cpbd.beam import get_envelope
+from ocelot.cpbd.beam import Particle, ParticleArray, Twiss, get_envelope
+from ocelot.cpbd.elements.bend import Bend
+from ocelot.cpbd.elements.cavity import Cavity
+from ocelot.cpbd.elements.drift import Drift
+from ocelot.cpbd.elements.monitor import Monitor
+from ocelot.cpbd.elements.quadrupole import Quadrupole
+from ocelot.cpbd.elements.rbend import RBend
+from ocelot.cpbd.elements.sbend import SBend
+from ocelot.cpbd.elements.solenoid import Solenoid
 from ocelot.cpbd.track import track
-from ocelot.cpbd.optics import UnstableLatticeError, lattice_transfer_map, twiss
+from ocelot.cpbd.navi import Navigator
+from ocelot.cpbd.observation import Face, Observation, ResolvedObservation
+from ocelot.cpbd.optics import (
+    UnstableLatticeError, _design_at_face, _resolve_design_phase, lattice_transfer_map, twiss,
+)
 from ocelot.cpbd.elements.optic_element import OpticElement
+from ocelot.cpbd.physics_proc import PhysProc
 from ocelot.cpbd.tm_utils import SecondOrderMult
 
 
-def weights_default(val):
+_Location: TypeAlias = OpticElement | Observation
+_FaceKeys: TypeAlias = dict[ResolvedObservation, list[Observation]]
+_Rules: TypeAlias = dict[str | _Location, dict]
+_References: TypeAlias = dict[_Location, Twiss | None]
+_ConstraintKey = TypeVar("_ConstraintKey", bound=str | _Location)
+_Constraints: TypeAlias = Mapping[_ConstraintKey, bool | float | dict]
+_Variable: TypeAlias = OpticElement | tuple[Quadrupole, ...] | list[Twiss | str] | dict[Quadrupole, float]
+_Bounds: TypeAlias = Sequence[float] | None
+
+
+def _constraint_faces(
+    lat: MagneticLattice,
+    constr: _Constraints[_ConstraintKey],
+    references: Iterable[_Location],
+) -> _FaceKeys:
+    """Resolve each explicit constraint, reference and delta endpoint.
+
+    The result groups the original keys by sequence index and normalized
+    face. Distinct selectors may name one position, while successive thin
+    elements at the same distance must remain distinguishable. Plain keys
+    are evaluated separately at their historical sampling points.
+    """
+    locations: _FaceKeys = {}
+    delta = constr.get("delta")
+    delta_keys = delta.keys() if isinstance(delta, dict) else ()
+    for key in dict.fromkeys((*constr, *references, *delta_keys)):
+        if isinstance(key, Observation):
+            locations.setdefault(lat.resolve_observation(key), []).append(key)
+    return locations
+
+
+def _reference_points(rules: _Rules) -> _References:
+    """Reserve a sample for every upstream location used by a two-point rule.
+
+    Each trial starts with empty samples. A rule such as
+    ``["->", q.centre, 2.0]`` needs the value at the quadrupole centre
+    from that same trial, even if the centre has no target of its own.
+    """
+    return {
+        rule[1]: None
+        for conditions in rules.values()
+        for rule in conditions.values()
+        if isinstance(rule, list) and rule and rule[0] == "->"
+    }
+
+
+def _point_penalty(
+    key: _Location,
+    point: Twiss,
+    rules: _Rules,
+    references: _References,
+    weights: Callable[[str], float],
+) -> float:
+    """Evaluate the dictionary matchers' constraints at one optical state.
+
+    Global inequalities apply only to the original sampling grid. Adding
+    a centre target must not count the same global constraint a second time.
+    Store upstream samples before evaluating local rules. A reference rule
+    compares against a sampled number plus an optional offset.
+    """
+    penalty = 0.0
+    if not isinstance(key, Observation):
+        for quantity, rule in rules.get("global", {}).items():
+            if isinstance(rule, list):
+                op, limit = rule[:2]
+                value = getattr(point, quantity)
+                if (op == "<" and value > limit) or (op == ">" and value < limit):
+                    penalty += weights(quantity) * (value - limit) ** 2
+
+    if key in references:
+        references[key] = deepcopy(point)
+
+    for quantity, rule in rules.get(key, {}).items():
+        value = getattr(point, quantity)
+        if isinstance(rule, str):
+            continue  # Symbolic targets have no numerical penalty.
+        if not isinstance(rule, list):
+            penalty += weights(quantity) * (rule - value) ** 2
+            continue
+
+        op, target = rule[:2]
+        if op == "->":
+            reference = references[target]
+            if reference is None:
+                message = f"Reference {target.id} must precede {key.id} in the lattice."
+                if isinstance(target, Observation) or isinstance(key, Observation):
+                    raise ValueError(message)
+                # Legacy plain-element constraints report and skip missing samples.
+                print(f"Constraint error: {message}")
+                continue
+            offset = float(rule[2]) if len(rule) > 2 else 0.0
+            penalty += (value - (getattr(reference, quantity) + offset)) ** 2
+            continue
+
+        compared = abs(value) if op in ("a<", "a>") else value
+        if ((op in ("<", "a<") and compared > target) or
+                (op in (">", "a>") and compared < target)):
+            penalty += weights(quantity) * (compared - target) ** 2
+        # Preserve the legacy unweighted term for negative values in inequalities.
+        if value < 0:
+            penalty += (value - target) ** 2
+    return penalty
+
+
+def _element_points(
+    index: int,
+    element: OpticElement,
+    entrance: Twiss,
+    locations: _FaceKeys,
+) -> Iterator[tuple[_Location, Twiss]]:
+    """Yield the constraint key and design Twiss for one lattice occurrence.
+
+    Sample an explicit centre from the entrance before traversing the
+    complete element. This preserves the original map and edge sequence.
+    Plain keys see every map output, whereas an explicit exit sees only
+    the final output, with complete phase turns restored in radians.
+    """
+    face: Face
+    for face in ("entrance", "centre"):
+        for key in locations.get((index, face), ()):
+            yield key, _design_at_face(element, entrance, face)
+    point = entrance
+    for tm in element.first_order_tms:
+        point = tm * point
+        yield element, point
+    if locations:
+        _resolve_design_phase(point, entrance, element, element.l)
+    for key in locations.get((index, "exit"), ()):
+        yield key, point
+
+
+class _EnvelopeProbe(PhysProc):
+    """Measure a tracked beam at a face without saving a bunch per target."""
+
+    def __init__(self, bounds: _Bounds, slice: str | None) -> None:
+        """Use the same longitudinal bounds and slice centre as tracking."""
+        super().__init__()
+        self.bounds = bounds
+        self.slice = slice
+        self.point: Twiss | None = None
+
+    def apply(self, p_array: ParticleArray, dz: float) -> None:
+        """Save the instantaneous envelope at the navigator position in metres.
+
+        This point process leaves the particles untouched. No integration
+        over the tracking step ``dz`` is needed to measure the envelope.
+        """
+        self.point = get_envelope(p_array, bounds=self.bounds, slice=self.slice)
+        self.point.s = self.z0
+
+
+def _beam_points(
+    lat: MagneticLattice,
+    navi: Navigator,
+    p_array: ParticleArray,
+    locations: _FaceKeys,
+    bounds: _Bounds,
+    slice: str | None,
+) -> Iterator[tuple[_Location, Twiss]]:
+    """Track a trial bunch once and yield each constraint key and its envelope.
+
+    Plain elements use the history entry nearest their entrance in metres.
+    A temporary navigator records explicit faces with one point process
+    per resolved position, including distinct kicks at the same distance.
+    ``bounds`` and ``slice`` apply to both kinds of samples. A missing
+    sample raises ``ValueError``, for example after total particle loss.
+    """
+    if locations:
+        # Resetting this shallow copy gives it its own process table and
+        # preserves the live lattice used by the optimizer.
+        navi = copy(navi)
+    navi.go_to_start()
+    probes = {position: _EnvelopeProbe(bounds, slice) for position in locations}
+    if probes:
+        points = [Observation(*position) for position in probes]
+        navi.add_physics_processes(probes.values(), points, points)
+    history, _ = track(lat, p_array, navi, print_progress=False, bounds=bounds, slice=slice)
+    positions = np.array([tw.s for tw in history])
+    entrance_s = 0.
+    for index, element in enumerate(lat.sequence):
+        nearest = np.abs(positions - entrance_s).argmin()
+        yield element, history[nearest]
+        entrance_s += element.l
+        face: Face
+        for face in ("entrance", "centre", "exit"):
+            for key in locations.get((index, face), ()):
+                point = probes[index, face].point
+                if point is None:
+                    raise ValueError(f"Tracking did not reach observation {key.id}.")
+                yield key, point
+
+
+def _design_weights(val: str) -> float:
+    """Return the default weight of a design optics constraint in ``match``."""
     if val == 'periodic':
         return 10000001.0
     if val == 'total_len':
@@ -39,199 +246,131 @@ def weights_default(val):
     return 0.0001
 
 
-def match(lat, constr, vars, tw, verbose=True, max_iter=1000, method='simplex', weights=weights_default,
-          vary_bend_angle=False, min_i5=False, tol=1e-5):
+def match(
+    lat: MagneticLattice,
+    constr: _Constraints[_ConstraintKey],
+    vars: Sequence[_Variable],
+    tw: Twiss,
+    verbose: bool = True,
+    max_iter: int = 1000,
+    method: Literal["simplex", "cg", "bfgs"] = "simplex",
+    weights: Callable[[str], float] = _design_weights,
+    vary_bend_angle: bool = False,
+    min_i5: bool = False,
+    tol: float = 1e-5,
+) -> np.ndarray:
+    """Fit design optics to a dictionary of Twiss constraints.
+
+    Parameters
+    ----------
+    lat, tw
+        Lattice and entrance optics. Positions are measured in metres
+        from the lattice entrance. Phase advances are in radians.
+    constr
+        A plain element key applies after each map at every placement.
+        An observation selects one face of one placement. Each key maps
+        quantity names to numerical targets or comparison rules, e.g.
+        ``{"beta_x": ["<", 10.], "alpha_x": 0.}``. The operators ``a<``
+        and ``a>`` compare magnitudes. Use ``["->", earlier_face, offset]``
+        to target the value at an earlier position plus an offset. An
+        explicit reference downstream of the target raises ``ValueError``.
+
+        The special keys ``"periodic"``, ``"total_len"`` and ``"global"``
+        select periodic entrance optics, a total length in metres and
+        inequalities applied after every map. The experimental ``"delta"``
+        constraint uses the second value minus the first, e.g.
+        ``{q.entrance: ["mux", 0.], q.exit: ["mux", 0.], "val": 1., "weight": 100.}``.
+    vars
+        Knobs in optimizer order. Vary an element, a seed field such as
+        ``[tw, "beta_x"]``, a tuple of quadrupoles sharing one strength,
+        or a dictionary mapping each quadrupole to its strength scale.
+        Trials update lattice elements in place. Fitted seed fields are
+        written to ``tw``.
+    verbose, max_iter, method, tol
+        Print trial errors, limit iterations, select the SciPy optimizer
+        and set its stopping tolerance.
+    weights
+        Return the penalty weight for a quantity name.
+    vary_bend_angle, min_i5
+        Vary bend angle in radians instead of strength, or include the
+        fifth radiation integral in the objective, respectively.
+
+    Returns
+    -------
+    numpy.ndarray
+        Fitted values in the order of ``vars``.
+
+    Examples
+    --------
+    To match the horizontal beta to 5 m at the second placement of ``q``,
+    vary the shared quadrupole strength::
+
+        targets = {q.centre(occurrence=1): {"beta_x": 5.}}
+        strengths = match(lat, targets, [q], tw, verbose=False)
     """
-    Function to match twiss parameters. To find periodic solution for a lattice use MagneticLattice.periodic_twiss(tws)
 
-    :param lat: MagneticLattice
-    :param constr: dictionary, constrains. Example:
-            'periodic':True - means the "match" function tries to find periodic solution at the ends of lattice:
-                constr = {elem1:{'beta_x':15, 'beta_y':2}, 'periodic':True}
+    rules: _Rules = {
+        key: value for key, value in constr.items() if isinstance(value, dict)
+    }
+    total_len = constr.get("total_len")
 
-            "hard" constrains on the end of elements (elem1, elem2):
-                constr = {elem1:{'alpha_x':5, 'beta_y':5}, elem2:{'Dx':0 'Dyp':0, 'alpha_x':5, 'beta_y':5}}
-
-            or mixture of "soft" and "hard" constrains:
-                constr = {elem1:{'alpha_x':[">", 5], 'beta_y':5}, elem2:{'Dx':0 'Dyp':0, 'alpha_x':5, 'beta_y':[">", 5]}}
-
-                in case one wants to constrain absolute value of variable, the constrains can be:
-                constr = {elem1:{'alpha_x':["a>", 5], "alpha_y": ["a<", 1]}}
-                        - which means np.abs(alpha_x) > 5 and np.abs(alpha_y) < 1
-
-            in case one needs global control on beta function, the constrains can be written following way.
-                constr = {elem1:{'alpha_x':5, 'beta_y':5}, 'global': {'beta_x': ['>', 10]}}
-
-            Experimental constrain (CAN BE DISABLED or CHANGED AT ANY MOMENT)
-                constr = {"delta": {ELEM1: ["muy", 0],  ELEM2: ["muy", 0], "val":  3*np.pi/2, "weight": 100007}}
-                        - try to satisfy: tws.muy at ELEM2 - tws.muy at ELEM1 == 'val'
-                        - difference between ELEM1 and ELEM2 of twiss parameter "muy" (can be any) == "val"
-                        - ELEM1: ["muy", 0] - 0 here means nothing it is just place to store value of muy
-                        - pay attantion to order of elements. since val is sensitive to sign. SO element
-
-    :param vars: list of elements e.g. vars = [QF, QD] or it can be initial twiss parameters:
-                vars = [[tws0, 'beta_x'], [tws0, 'beta_y'], [tws0, 'alpha_x'], [tws0, 'alpha_y']].
-                A tuple of quadrupoles can be passed as a variable to constrain their strengths
-                to the same value, e.g., vars = [(QF, QD)].
-                A dictionary with quadrupoles as keys and their relative strengths as values
-                can be used for more flexible constraints, e.g., vars = [{QF: 1.0, QD: -1.0}],
-                which constrains QD and QF to have equal strengths with opposite signs.
-    :param tw: initial Twiss
-    :param verbose: allow print output of minimization procedure
-    :param max_iter:
-    :param method: string, available 'simplex', 'cg', 'bfgs'
-    :param weights: function returns weights, for example
-                    def weights_default(val):
-                        if val == 'periodic': return 10000001.0
-                        if val == 'total_len': return 10000001.0
-                        if val in ['Dx', 'Dy', 'Dxp', 'Dyp']: return 10000002.0
-                        if val in ['alpha_x', 'alpha_y']: return 100007.0
-                        if val in ['mux', 'muy']: return 10000006.0
-                        if val in ['beta_x', 'beta_y']: return 100007.0
-                        return 0.0001
-    :param vary_bend_angle: False, allow to vary "angle" of the dipoles instead of the focusing strength "k1"
-    :param min_i5: minimization of the radiation integral I5. Can be useful for storage rings.
-    :param tol: tolerance default 1e-5
-    :return: result
-    """
-
-    # tw = deepcopy(tw0)
-
-    def errf(x):
-
+    def errf(x: np.ndarray) -> float:
+        """Apply one trial vector and accumulate weighted design optics penalties."""
         tw_loc = deepcopy(tw)
         tw0 = deepcopy(tw)
 
-
-        # parameter to be varied is determined by variable class
-
-        for i in range(len(vars)):
-            if isinstance(vars[i], Drift):
+        for i, variable in enumerate(vars):
+            if isinstance(variable, Drift):
                 if x[i] < 0:
-                    # print('negative length in match')
                     return weights('negative_length')
 
-                vars[i].l = x[i]
-            if isinstance(vars[i], Quadrupole):
-                vars[i].k1 = x[i]
-            if isinstance(vars[i], Solenoid):
-                vars[i].k = x[i]
-            if isinstance(vars[i], (RBend, SBend, Bend)):
+                variable.l = x[i]
+            if isinstance(variable, Quadrupole):
+                variable.k1 = x[i]
+            if isinstance(variable, Solenoid):
+                variable.k = x[i]
+            if isinstance(variable, (RBend, SBend, Bend)):
                 if vary_bend_angle:
-                    vars[i].angle = x[i]
+                    variable.angle = x[i]
                 else:
-                    vars[i].k1 = x[i]
-            if isinstance(vars[i], list):
-                if isinstance(vars[i][0], Twiss) and isinstance(vars[i][1], str):
-                    k = vars[i][1]
+                    variable.k1 = x[i]
+            if isinstance(variable, list):
+                if isinstance(variable[0], Twiss) and isinstance(variable[1], str):
+                    k = variable[1]
                     setattr(tw_loc, k, x[i])
-            if isinstance(vars[i], tuple):
-            # all quads strength in tuple varied simultaneously
-                for v in vars[i]:
-                    v.k1 = x[i]
-            if isinstance(vars[i], dict):
-            # all quads strength in dict keys varied simultaneously
-            # with coupling parameters given as values.
-                for q in vars[i].keys():
-                    q.k1 = vars[i][q] * x[i]
+            if isinstance(variable, tuple):
+                for quadrupole in variable:
+                    quadrupole.k1 = x[i]
+            if isinstance(variable, dict):
+                for quadrupole, scale in variable.items():
+                    quadrupole.k1 = scale * x[i]
 
         err = 0.0
-        if "periodic" in constr.keys():
-            if constr["periodic"]:
-                try:
-                    tw_loc = lat.periodic_twiss(tw_loc)
-                except UnstableLatticeError:
-                    return weights('periodic')
-                tw0 = deepcopy(tw_loc)
+        if constr.get("periodic"):
+            try:
+                tw_loc = lat.periodic_twiss(tw_loc)
+            except UnstableLatticeError:
+                return weights('periodic')
+            tw0 = deepcopy(tw_loc)
 
-        # save reference points where equality is asked
+        references = _reference_points(rules)
+        tw_loc.s = 0.
+        locations = _constraint_faces(lat, constr, references)
+        for index, element in enumerate(lat.sequence):
+            for e, tw_loc in _element_points(index, element, tw_loc, locations):
+                if 'delta' in rules and e in rules['delta']:
+                    quantity = rules['delta'][e][0]
+                    rules['delta'][e][1] = getattr(tw_loc, quantity)
+                err += _point_penalty(e, tw_loc, rules, references, weights)
 
-        ref_hsh = {}  # penalties on two-point inequalities
-        for e in constr.keys():
-            if e == 'periodic':
-                continue
-            if e == 'total_len':
-                continue
-            for k in constr[e].keys():
-                if isinstance(constr[e][k], list):
-                    if constr[e][k][0] == '->':
-                        # print 'creating reference to', constr[e][k][1].id
-                        ref_hsh[constr[e][k][1]] = {k: 0.0}
-        # evaluating global and point penalties
-
-        tw_loc.s = 0
-
-        for e in lat.sequence:
-            for tm in e.first_order_tms:
-                tw_loc = tm * tw_loc  # apply transfer map
-
-                # --- Global constraints ---
-                if 'global' in constr:
-                    for c, rule in constr['global'].items():
-                        if isinstance(rule, list):
-                            op, v1 = rule[0], rule[1]
-                            val = getattr(tw_loc, c)
-
-                            if op == '<' and val > v1:
-                                err += weights(c) * (val - v1) ** 2
-                            elif op == '>' and val < v1:
-                                err += weights(c) * (val - v1) ** 2
-
-                # --- Delta constraint update ---
-                if 'delta' in constr and e in constr['delta']:
-                    tw_k = constr['delta'][e][0]
-                    constr['delta'][e][1] = getattr(tw_loc, tw_k)
-
-                # --- Update reference hash if needed ---
-                if e in ref_hsh:
-                    ref_hsh[e] = deepcopy(tw_loc)
-
-                # --- Local constraints ---
-                if e in constr:
-                    for k, rule in constr[e].items():
-                        val = getattr(tw_loc, k)
-
-                        if isinstance(rule, list):
-                            op = rule[0]
-                            v1 = rule[1]
-
-                            if op == '<' and val > v1:
-                                err += weights(k) * (val - v1) ** 2
-                            elif op == '>' and val < v1:
-                                err += weights(k) * (val - v1) ** 2
-                            elif op == 'a<' and abs(val) > v1:
-                                err += weights(k) * (abs(val) - v1) ** 2
-                            elif op == 'a>' and abs(val) < v1:
-                                err += weights(k) * (abs(val) - v1) ** 2
-                            elif op == '->':
-                                try:
-                                    dv1 = float(rule[2]) if len(rule) > 2 else 0.0
-                                    ref_val = getattr(ref_hsh[v1], k)
-                                    err += (val - (ref_val + dv1)) ** 2
-                                    if val < v1:
-                                        err += (val - v1) ** 2
-                                except Exception as ex:
-                                    print(f'Constraint error: rval should precede lval in lattice ({ex})')
-
-                            if val < 0:
-                                err += (val - v1) ** 2
-
-                        elif isinstance(rule, str):
-                            # handle symbolic constraints if any
-                            pass
-                        else:
-                            # direct comparison
-                            ref_val = rule
-                            err += weights(k) * (ref_val - val) ** 2
-        if "total_len" in constr.keys():
-            total_len = constr["total_len"]
+        if isinstance(total_len, (int, float)):
             err = err + weights('total_len') * (tw_loc.s - total_len) ** 2
 
-        if 'delta' in constr.keys():
-            delta_dict = constr['delta']
+        if 'delta' in rules.keys():
+            delta_dict = rules['delta']
             elems = []
             for e in delta_dict.keys():
-                if isinstance(e, OpticElement):
+                if isinstance(e, (OpticElement, Observation)):
                     elems.append(e)
             delta_err = delta_dict["weight"] * (delta_dict[elems[1]][1] - delta_dict[elems[0]][1] - delta_dict["val"])**2
             err = err + delta_err
@@ -249,41 +388,27 @@ def match(lat, constr, vars, tw, verbose=True, max_iter=1000, method='simplex', 
             if Je < 0 or Jx < 0 or Jy < 0:
                 err = 100000.0
 
-        # c1, c2 = natural_chromaticity(lat, tw0)
-        # err += ( c1**2 + c2**2) * 1.e-6
-
         if verbose:
             print('iteration error:', err)
         return err
 
-
-    # list of arguments determined based on the variable class
-
     x = [0.0] * len(vars)
-    for i in range(len(vars)):
-        if vars[i].__class__ == list:
-            if vars[i][0].__class__ == Twiss and vars[i][1].__class__ == str:
-                k = vars[i][1]
+    for i, variable in enumerate(vars):
+        if isinstance(variable, list):
+            if isinstance(variable[0], Twiss) and isinstance(variable[1], str):
+                k = variable[1]
                 x[i] = getattr(tw, k)
-                # if k in ['beta_x', 'beta_y']:
-                #     x[i] = 10
-                # else:
-                #     x[i] = 0.0
-        if vars[i].__class__ == tuple:
-            x[i] = vars[i][0].k1
-        if vars[i].__class__ == dict:
-            q = list(vars[i].keys())[0]
-            x[i] = q.k1 / vars[i][q]
-        if vars[i].__class__ == Quadrupole:
-            x[i] = vars[i].k1
-        if vars[i].__class__ == Drift:
-            x[i] = vars[i].l
-        if vars[i].__class__ in [RBend, SBend, Bend]:
-            # TODO: need a way to vary 2 aattributes of a class
-            if vary_bend_angle:
-                x[i] = vars[i].angle
-            else:
-                x[i] = vars[i].k1
+        if isinstance(variable, tuple):
+            x[i] = variable[0].k1
+        if isinstance(variable, dict):
+            q = list(variable.keys())[0]
+            x[i] = q.k1 / variable[q]
+        if type(variable) is Quadrupole:
+            x[i] = variable.k1
+        if type(variable) is Drift:
+            x[i] = variable.l
+        if isinstance(variable, (RBend, SBend, Bend)):
+            x[i] = variable.angle if vary_bend_angle else variable.k1
 
     print("initial value: x = ", x)
     if method == 'simplex':
@@ -294,20 +419,18 @@ def match(lat, constr, vars, tw, verbose=True, max_iter=1000, method='simplex', 
         res = fmin_bfgs(errf, x, gtol=tol, epsilon=1.e-5, maxiter=max_iter)
 
 
-    # if initial twiss was varied set the twiss argument object to resulting value
-
-    for i in range(len(vars)):
-        if vars[i].__class__ == list:
-            if vars[i][0].__class__ == Twiss and vars[i][1].__class__ == str:
-                k = vars[i][1]
+    # Write optimized entrance fields back to the caller's seed.
+    for i, variable in enumerate(vars):
+        if isinstance(variable, list):
+            if isinstance(variable[0], Twiss) and isinstance(variable[1], str):
+                k = variable[1]
                 setattr(tw, k, res[i])
-
-    # update MagneticLattice total length in case a Drift length was in list of variables
 
     return res
 
 
-def weights_default(val):
+def weights_default(val: str) -> float:
+    """Return the default weight of an envelope constraint in ``match_beam``."""
     if val == 'periodic':
         return 1
     if val == 'total_len':
@@ -331,163 +454,118 @@ def weights_default(val):
     return 1
 
 
-def match_beam(lat, constr, vars, p_array, navi, verbose=True, max_iter=1000, method='simplex', weights=weights_default,
-               vary_bend_angle=False, min_i5=False, bounds=None, slice=None):
+def match_beam(
+    lat: MagneticLattice,
+    constr: _Constraints[_ConstraintKey],
+    vars: Sequence[_Variable],
+    p_array: ParticleArray,
+    navi: Navigator,
+    verbose: bool = True,
+    max_iter: int = 1000,
+    method: Literal["simplex", "cg", "bfgs", "powell", "diff_evolution"] = "simplex",
+    weights: Callable[[str], float] = weights_default,
+    vary_bend_angle: bool = False,
+    min_i5: bool = False,
+    bounds: _Bounds = None,
+    slice: str | None = None,
+) -> np.ndarray | OptimizeResult:
+    """Fit tracked bunch envelopes to constraints at elements or explicit faces.
+
+    Parameters
+    ----------
+    lat, vars
+        Lattice and ordered knobs. Each trial updates the varied magnets
+        or drift lengths in place.
+    constr
+        Map elements or observations to dictionaries of envelope targets
+        such as ``{"beta_x": 5.}`` in metres. A plain element samples the
+        history nearest its entrance. Explicit observations measure at the
+        requested face, even between thin kicks at the same position.
+        For ``["->", earlier_face, offset]`` the reference must be sampled
+        first. A downstream explicit reference raises ``ValueError``.
+    p_array, navi
+        Initial bunch and navigator with the required physics processes.
+        Each trial tracks a fresh bunch copy. When explicit faces are used,
+        their temporary probes leave the supplied navigator unchanged.
+    verbose, max_iter, method
+        Print trial errors, limit iterations and select the SciPy optimizer.
+    weights
+        Return the penalty weight for a quantity name.
+    vary_bend_angle, min_i5
+        Vary bend angle in radians instead of strength, or include the
+        fifth radiation integral in the objective, respectively.
+    bounds, slice
+        Optional lower and upper longitudinal bounds in units of rms
+        bunch length. Use ``slice="Imax"`` to centre them at peak current.
+        The default centre is the mean longitudinal coordinate.
+
+    Returns
+    -------
+    numpy.ndarray or scipy.optimize.OptimizeResult
+        Fitted knob values in input order. The Powell and differential
+        evolution methods return a result object with those values in ``.x``.
+
+    Examples
+    --------
+    Fit a waist immediately after the second thin lens::
+
+        targets = {lens.exit(occurrence=1): {"alpha_x": 0.}}
+        strengths = match_beam(lat, targets, [q], p_array, navi)
     """
-    Function to match twiss parameters
-
-    :param lat: MagneticLattice
-    :param constr: dict in format {elem1:{'beta_x':15, 'beta_y':2}, 'periodic':True} try to find periodic solution or
-                constr = {elem1:{'alpha_x':5, 'beta_y':5}, elem2:{'Dx':0 'Dyp':0, 'alpha_x':5, 'beta_y':5} and so on.
-    :param vars: list of elements e.g. vars = [QF, QD]
-    :param p_array: initial ParticleArray
-    :param navi: Navigator with added PhysProcess if needed
-    :param verbose: allow print output of minimization procedure
-    :param max_iter:
-    :param method: string, available 'simplex', 'cg', 'bfgs'
-    :param weights: function returns weights, for example
-                    def weights_default(val):
-                        if val == 'periodic': return 10000001.0
-                        if val == 'total_len': return 10000001.0
-                        if val in ['Dx', 'Dy', 'Dxp', 'Dyp']: return 10000002.0
-                        if val in ['alpha_x', 'alpha_y']: return 100007.0
-                        if val in ['mux', 'muy']: return 10000006.0
-                        if val in ['beta_x', 'beta_y']: return 100007.0
-                        return 0.0001
-    :param vary_bend_angle: False, allow to vary "angle" of the dipoles instead of the focusing strength "k1"
-    :param min_i5: minimization of the radiation integral I5. Can be useful for storage rings.
-    :return: result
-    """
-
-    # tw = deepcopy(tw0)
-
     run_number = 1
-    def errf(x):
+
+    rules: _Rules = {
+        key: value for key, value in constr.items() if isinstance(value, dict)
+    }
+    total_len = constr.get("total_len")
+
+    def errf(x: np.ndarray) -> float:
+        """Track a private bunch for this trial and sum the envelope penalties."""
         p_array0 = deepcopy(p_array)
         tws = get_envelope(p_array0, bounds=bounds, slice=slice)
         tw_loc = deepcopy(tws)
         tw0 = deepcopy(tws)
         nonlocal run_number
 
-
-        # parameter to be varied is determined by variable class
-
-        for i in range(len(vars)):
-            if vars[i].__class__ == Drift:
+        for i, variable in enumerate(vars):
+            if type(variable) is Drift:
                 if x[i] < 0:
-                    # print('negative length in match')
                     return weights('negative_length')
-                    pass
-                vars[i].l = x[i]
-            if vars[i].__class__ == Quadrupole:
-                vars[i].k1 = x[i]
-            if vars[i].__class__ == Solenoid:
-                vars[i].k = x[i]
-            if vars[i].__class__ in [RBend, SBend, Bend]:
+                variable.l = x[i]
+            if type(variable) is Quadrupole:
+                variable.k1 = x[i]
+            if type(variable) is Solenoid:
+                variable.k = x[i]
+            if isinstance(variable, (RBend, SBend, Bend)):
                 if vary_bend_angle:
-                    vars[i].angle = x[i]
+                    variable.angle = x[i]
                 else:
-                    vars[i].k1 = x[i]
-            if vars[i].__class__ == list:
-                if vars[i][0].__class__ == Twiss and vars[i][1].__class__ == str:
-                    k = vars[i][1]
+                    variable.k1 = x[i]
+            if isinstance(variable, list):
+                if isinstance(variable[0], Twiss) and isinstance(variable[1], str):
+                    k = variable[1]
                     setattr(tw_loc, k, x[i])
-            if vars[i].__class__ == tuple:  # all quads strength in tuple varied simultaneously
-                for v in vars[i]:
-                    v.k1 = x[i]
+            if isinstance(variable, tuple):
+                for quadrupole in variable:
+                    quadrupole.k1 = x[i]
 
         err = 0.0
-        if "periodic" in constr.keys():
-            if constr["periodic"] is True:
-                try:
-                    tw_loc = lat.periodic_twiss(tw_loc)
-                except UnstableLatticeError:
-                    return weights('periodic')
-                tw0 = deepcopy(tw_loc)
+        if constr.get("periodic") is True:
+            try:
+                tw_loc = lat.periodic_twiss(tw_loc)
+            except UnstableLatticeError:
+                return weights('periodic')
+            tw0 = deepcopy(tw_loc)
 
-        # save reference points where equality is asked
+        references = _reference_points(rules)
+        locations = _constraint_faces(lat, constr, references)
+        for e, tw_loc in _beam_points(lat, navi, p_array0, locations, bounds, slice):
+            err += _point_penalty(e, tw_loc, rules, references, weights)
 
-        ref_hsh = {}  # penalties on two-point inequalities
-
-        for e in constr.keys():
-            if e == 'periodic':
-                continue
-            if e == 'total_len':
-                continue
-            for k in constr[e].keys():
-                if constr[e][k].__class__ == list:
-                    if constr[e][k][0] == '->':
-                        # print 'creating reference to', constr[e][k][1].id
-                        ref_hsh[constr[e][k][1]] = {k: 0.0}
-
-        # print 'references:', ref_hsh.keys()
-
-        # evaluating global and point penalties
-
-        # tw_loc.s = 0
-        # print("start = ", get_envelope(p_array0))
-        navi.go_to_start()
-        tws_list, p_array0 = track(lat, p_array0, navi, print_progress=False, bounds=bounds, slice=slice)
-        s = np.array([tw.s for tw in tws_list])
-        # print("stop = ", tws_list[-1])
-        L = 0.
-        for e in lat.sequence:
-            indx = (np.abs(s - L)).argmin()
-            L += e.l
-            tw_loc = tws_list[indx]
-
-            # --- Global constraints ---
-            if 'global' in constr:
-                for c, rule in constr['global'].items():
-                    if isinstance(rule, list):
-                        op, v1 = rule[0], rule[1]
-                        val = getattr(tw_loc, c)
-
-                        if op == '<' and val > v1:
-                            err += weights(c) * (val - v1) ** 2
-                        elif op == '>' and val < v1:
-                            err += weights(c) * (val - v1) ** 2
-
-            # --- Store reference ---
-            if e in ref_hsh:
-                ref_hsh[e] = deepcopy(tw_loc)
-
-            # --- Local constraints ---
-            if e in constr:
-                for k, rule in constr[e].items():
-                    val = getattr(tw_loc, k)
-
-                    if isinstance(rule, list):
-                        op = rule[0]
-                        v1 = rule[1]
-
-                        if op == '<' and val > v1:
-                            err += weights(k) * (val - v1) ** 2
-                        elif op == '>' and val < v1:
-                            err += weights(k) * (val - v1) ** 2
-                        elif op == 'a<' and abs(val) > v1:
-                            err += weights(k) * (abs(val) - v1) ** 2
-                        elif op == 'a>' and abs(val) < v1:
-                            err += weights(k) * (abs(val) - v1) ** 2
-                        elif op == '->':
-                            try:
-                                dv1 = float(rule[2]) if len(rule) > 2 else 0.0
-                                ref_val = getattr(ref_hsh[v1], k)
-                                err += (val - (ref_val + dv1)) ** 2
-                                if val < v1:
-                                    err += (val - v1) ** 2
-                            except Exception as ex:
-                                print(f'Constraint error: rval should precede lval in lattice ({ex})')
-
-                        if val < 0:
-                            err += (val - v1) ** 2
-
-                    else:
-                        err += weights(k) * (rule - val) ** 2
-        for v in vars:
-            print(v.id, v.k1)
-        if "total_len" in constr.keys():
-            total_len = constr["total_len"]
+        for variable in vars:
+            if isinstance(variable, OpticElement):
+                print(variable.id, variable.k1)
+        if isinstance(total_len, (int, float)):
             err = err + weights('total_len') * (tw_loc.s - total_len) ** 2
 
         if min_i5:
@@ -503,39 +581,29 @@ def match_beam(lat, constr, vars, p_array, navi, verbose=True, max_iter=1000, me
             if Je < 0 or Jx < 0 or Jy < 0:
                 err = 100000.0
 
-        # c1, c2 = natural_chromaticity(lat, tw0)
-        # err += ( c1**2 + c2**2) * 1.e-6
-
         if verbose:
             print(f"Run Number: {run_number}/{max_iter}, iteration error: {err}" )
-        run_number +=1
+        run_number += 1
 
         return err
 
-
-    # list of arguments determined based on the variable class
-
     x = [0.0] * len(vars)
-    for i in range(len(vars)):
-        if vars[i].__class__ == list:
-            if vars[i][0].__class__ == Twiss and vars[i][1].__class__ == str:
-                k = vars[i][1]
+    for i, variable in enumerate(vars):
+        if isinstance(variable, list):
+            if isinstance(variable[0], Twiss) and isinstance(variable[1], str):
+                k = variable[1]
                 if k in ['beta_x', 'beta_y']:
                     x[i] = 10.0
                 else:
                     x[i] = 0.0
-        if vars[i].__class__ == tuple:
-            x[i] = vars[i][0].k1
-        if vars[i].__class__ == Quadrupole:
-            x[i] = vars[i].k1
-        if vars[i].__class__ == Drift:
-            x[i] = vars[i].l
-        if vars[i].__class__ in [RBend, SBend, Bend]:
-            # TODO: need a way to vary 2 aattributes of a class
-            if vary_bend_angle:
-                x[i] = vars[i].angle
-            else:
-                x[i] = vars[i].k1
+        if isinstance(variable, tuple):
+            x[i] = variable[0].k1
+        if type(variable) is Quadrupole:
+            x[i] = variable.k1
+        if type(variable) is Drift:
+            x[i] = variable.l
+        if isinstance(variable, (RBend, SBend, Bend)):
+            x[i] = variable.angle if vary_bend_angle else variable.k1
 
     print("initial value: x = ", x)
     if method == 'simplex':
@@ -547,23 +615,8 @@ def match_beam(lat, constr, vars, p_array, navi, verbose=True, max_iter=1000, me
     if method == 'powell':
         res = minimize(errf, x, method='Powell', tol=1.e-5, options={"maxiter": max_iter})
     if method == "diff_evolution":
-        workers = multiprocessing.cpu_count()
-        bounds = []
-        for xi in x:
-            bounds.append((-5, 5))
-        res = differential_evolution(errf, bounds, maxiter=max_iter, workers=1)
-
-    # if initial twiss was varied set the twiss argument object to resulting value
-
-    # for i in range(len(vars)):
-    #    if vars[i].__class__ == list:
-    #        if vars[i][0].__class__ == Twiss and vars[i][1].__class__ == str:
-    #            k = vars[i][1]
-    #            tw.__dict__[k] = res[i]
-
-
-    # update MagneticLattice total length in case a Drift length was in list of variables
-
+        variable_limits = [(-5, 5) for _ in x]
+        res = differential_evolution(errf, variable_limits, maxiter=max_iter, workers=1)
 
     return res
 

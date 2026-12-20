@@ -51,7 +51,7 @@ __all__ = [
     "save_particle_array", "load_particle_array",
 
     # === Optics & Navigation ===
-    'fodo_parameters', 'lattice_transfer_map', "Navigator", 'twiss',
+    'fodo_parameters', 'lattice_transfer_map', "Navigator", "Observation", 'twiss',
     'periodic_twiss', 'UnstableLatticeError', "MethodTM",
 
     # === Lattice Elements ===
@@ -109,6 +109,7 @@ _LAZY_EXPORTS = {
     "MagneticLattice": ("ocelot.cpbd.magnetic_lattice", "MagneticLattice"),
     "merger": ("ocelot.cpbd.magnetic_lattice", "merger"),
     "Navigator": ("ocelot.cpbd.navi", "Navigator"),
+    "Observation": ("ocelot.cpbd.observation", "Observation"),
 
     # Beam and particle physics.
     "Twiss": ("ocelot.cpbd.beam.core", "Twiss"),

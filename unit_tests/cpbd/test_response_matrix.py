@@ -310,14 +310,18 @@ def test_drift_has_no_periodic_ring_response():
 
 @pytest.mark.parametrize("device", [Hcor, Monitor])
 @pytest.mark.parametrize("calculator", [LinacRmatrixRM, LinacSimRM, LinacDisperseTmatrixRM])
-def test_ambiguous_response_device_is_rejected(device, calculator):
+def test_ambiguous_response_device_is_rejected(
+    device: type[Hcor | Monitor],
+    calculator: type[LinacRmatrixRM | LinacSimRM | LinacDisperseTmatrixRM],
+) -> None:
+    """Direct response calculations also reject repeated devices without Orbit setup."""
     repeat = device()
     h = repeat if device is Hcor else Hcor()
     bpm = repeat if device is Monitor else Monitor()
     lat = MagneticLattice((h, Drift(l=1), bpm, repeat))
-    orbit = Orbit(lat, rm_method=calculator)
+    method = calculator(lat, [h], [], [bpm])
     with pytest.raises(ValueError, match="appears 2 times"):
-        orbit.response_matrix.calculate(Twiss(E=0.13))
+        method.calculate(Twiss(E=0.13))
 
 
 def test_fitted_matrix_matches_extract_and_save(tmp_path):

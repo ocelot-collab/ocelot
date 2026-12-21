@@ -1,5 +1,7 @@
 __author__ = 'Sergey Tomin'
 
+from collections.abc import Callable, Collection
+
 # Explicit re-exports used by existing simulation scripts.
 from ocelot.cpbd.beam import Beam as Beam
 from ocelot.cpbd.magnetic_lattice import MagneticLattice as MagneticLattice
@@ -14,7 +16,7 @@ from scipy.interpolate import splrep, splev
 from scipy.optimize import linprog
 from ocelot.cpbd.match import closed_orbit
 from ocelot.cpbd.elements import Hcor, Monitor, Vcor
-from ocelot.cpbd.response_matrix import ResponseMatrix
+from ocelot.cpbd.response_matrix import MeasureResponseMatrix, ResponseMatrix
 from scipy.linalg import block_diag, lstsq
 import copy
 import json
@@ -168,11 +170,28 @@ class LInfinityNorm(OrbitSVD):
 
 
 class Orbit(object):
-    def __init__(self, lattice, rm_method=None, disp_rm_method=None, empty=False):
+    def __init__(
+        self,
+        lattice: MagneticLattice,
+        rm_method: Callable[..., MeasureResponseMatrix] | None = None,
+        disp_rm_method: Callable[..., MeasureResponseMatrix] | None = None,
+        empty: bool = False,
+    ) -> None:
+        """Set up orbit correction with optional orbit and dispersion response factories.
+
+        By default, select all BPMs and correctors in lattice order before
+        constructing the response matrices. Each selected device must occur
+        once because it stores its own position. A repeated device raises
+        ``ValueError`` before any device is initialized.
+
+        Use ``orbit = Orbit(lat, empty=True)`` to defer both steps. For example,
+        ``orbit.create_bpms(["B1"])`` and ``orbit.create_correctors(["H1", "V1"])``
+        select only these IDs. Repeated devices outside the selection are allowed.
+        """
         self.lat = lattice
-        self.bpms = []
-        self.hcors = []
-        self.vcors = []
+        self.bpms: list[Monitor] = []
+        self.hcors: list[Hcor] = []
+        self.vcors: list[Vcor] = []
         self.nu_x = 0.
         self.nu_y = 0.
         self.rm_method = rm_method
@@ -183,8 +202,7 @@ class Orbit(object):
         self.orbit_solver = OrbitSVD()
 
         if not empty:
-            self.create_bpms()
-            self.create_correctors()
+            self._configure_devices((Monitor, Hcor, Vcor))
 
         if rm_method != None and (not empty):
             self.setup_response_matrix()
@@ -200,60 +218,78 @@ class Orbit(object):
         method = self.disp_rm_method(lattice=self.lat, hcors=self.hcors, vcors=self.vcors, bpms=self.bpms)
         self.disp_response_matrix = ResponseMatrix(method=method)
 
-    def create_bpms(self, bpm_list=None):
+    def _configure_devices(
+        self,
+        device_types: tuple[type[Monitor | Hcor | Vcor], ...],
+        selected_ids: Collection[str] | None = None,
+    ) -> None:
+        """Collect selected devices and their centres [m] before changing any state.
+
+        Scan once and use the lattice resolver on repeated identities to report
+        all conflicting indices. This avoids a full lattice scan per device.
         """
-        Search bpm in the lattice and create list of bpms
-        :param lattice: class MagneticLattice
-        :return: self.bpms - list of BPMs (class BPM)
-        """
-        self.bpms = []
-        L = 0.
-        for i, elem in enumerate(self.lat.sequence):
-            if elem.__class__ == Monitor:
-                if bpm_list is None or elem.id in bpm_list:
-                    try:
-                        elem.weight
-                    except:
-                        elem.weight = 1.
-                    elem.s = L + elem.l / 2.
-                    elem.x_ref = 0.
-                    elem.y_ref = 0.
-                    elem.Dx = 0.
-                    elem.Dy = 0.
-                    elem.Dx_des = 0.
-                    elem.Dy_des = 0.
-                    elem.lat_inx = i
-                    self.bpms.append(elem)
-            L += elem.l
-        if len(self.bpms) == 0:
+        selected = []
+        seen: set[int] = set()
+        s = 0.
+        for index, elem in enumerate(self.lat.sequence):
+            if type(elem) in device_types and (selected_ids is None or elem.id in selected_ids):
+                if id(elem) in seen:
+                    self.lat.resolve_element_index(elem)
+                seen.add(id(elem))
+                selected.append((elem, index, s + elem.l / 2.))
+            s += elem.l
+
+        if Monitor in device_types:
+            self.bpms = []
+        if Hcor in device_types:
+            self.hcors = []
+            self.vcors = []
+        for elem, index, centre in selected:
+            elem.s = centre
+            elem.lat_inx = index
+            if type(elem) is Monitor:
+                if not hasattr(elem, "weight"):
+                    elem.weight = 1.
+                elem.x_ref = elem.y_ref = 0.
+                elem.Dx = elem.Dy = 0.
+                elem.Dx_des = elem.Dy_des = 0.
+                self.bpms.append(elem)
+            elif type(elem) is Hcor:
+                self.hcors.append(elem)
+            else:
+                self.vcors.append(elem)
+
+        if Monitor in device_types and not self.bpms:
             print("there are not monitors")
+        if Hcor in device_types and not self.hcors:
+            logger.warning(" create_correctors: there are not horizontal correctors")
+        if Vcor in device_types and not self.vcors:
+            logging.warning(" create_correctors: there are not vertical correctors")
+
+    def create_bpms(self, bpm_list: Collection[str] | None = None) -> list[Monitor]:
+        """Initialize and return the selected BPMs in lattice order.
+
+        ``bpm_list`` filters by ID. With ``None``, select every monitor. Each
+        BPM stores its centre ``s`` [m] and zero-based ``lat_inx``. Reset reference
+        positions and dispersion [m] to zero and keep any existing weight.
+
+        For example, ``bpms = orbit.create_bpms(["B1", "B2"])`` selects all
+        distinct monitors with either ID. If a selected object occurs more
+        than once, raise ``ValueError`` and leave the previous selection intact.
+        """
+        self._configure_devices((Monitor,), bpm_list)
         return self.bpms
 
-    def create_correctors(self, cor_list=None):
+    def create_correctors(self, cor_list: Collection[str] | None = None) -> None:
+        """Populate ``hcors`` and ``vcors`` in lattice order, optionally filtering by ID.
+
+        Each selected corrector stores its centre ``s`` [m] and zero-based
+        ``lat_inx``. With ``cor_list=None``, select all correctors. For example,
+        ``orbit.create_correctors(["H1", "V1"])`` selects all distinct correctors
+        with either ID. If a selected object occurs more than once, raise
+        ``ValueError`` without changing either plane's selection.
         """
-        Search correctors (horizontal and vertical) in the lattice and create list of hcors and list of vcors
-        :param lattice: class MagneticLattice
-        :return:
-        """
-        self.hcors = []
-        self.vcors = []
-        L = 0.
-        for i, elem in enumerate(self.lat.sequence):
-            if elem.__class__ == Vcor:
-                if cor_list is None or elem.id in cor_list:
-                    elem.s = L+elem.l/2.
-                    elem.lat_inx = i
-                    self.vcors.append(elem)
-            elif elem.__class__ == Hcor:
-                if cor_list is None or elem.id in cor_list:
-                    elem.s = L+elem.l/2.
-                    elem.lat_inx = i
-                    self.hcors.append(elem)
-            L += elem.l
-        if len(self.hcors) == 0:
-            logger.warning(" create_correctors: there are not horizontal correctors")
-        if len(self.vcors) == 0:
-            logging.warning(" create_correctors: there are not vertical correctors")
+        self._configure_devices((Hcor, Vcor), cor_list)
 
     def get_ref_orbit(self):
         for bpm in self.bpms:

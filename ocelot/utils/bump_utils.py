@@ -2,6 +2,7 @@
 Utils for creating closed bumps in both planes and convert the correctors to dipoles
 S.Tomin, DESY, 11.2020
 """
+from collections.abc import Iterable
 from typing import Union, List, Type
 import numpy as np
 import copy
@@ -78,52 +79,47 @@ def bump_4cors(lat: MagneticLattice, cor_list: List[Union[Hcor, Vcor]], marker: 
     return a
 
 
-def convert_cors2dipoles(lat: MagneticLattice, cor_list: List[Union[Hcor, Vcor]], energy: float = 10.) -> MagneticLattice:
+def convert_cors2dipoles(
+    lat: MagneticLattice, cor_list: Iterable[Hcor | Vcor], energy: float = 10.,
+) -> MagneticLattice:
+    """Return a lattice with selected correctors replaced by bends.
+
+    Track an on-axis particle from the lattice entrance at ``energy`` [GeV].
+    Use its normalized transverse momenta just before and after each kick
+    as small-angle estimates of the bend edge angles [rad]. Horizontal
+    correctors use ``px``, vertical correctors use ``py`` and a π/2 roll.
+
+    Select correctors by object identity. A missing or multiply placed
+    corrector raises ``ValueError`` before tracking. The new sequence shares
+    unselected elements with ``lat`` and preserves their order and tracking
+    methods. Pass whole corrector objects. An observation or another
+    element type raises ``TypeError``.
+
+    Examples
+    --------
+    >>> import ocelot as ocl
+    >>> from ocelot.utils.bump_utils import convert_cors2dipoles
+    >>> d = ocl.Drift(l=1.)
+    >>> h = ocl.Hcor(l=.2, angle=.001, eid="H1")
+    >>> lat = ocl.MagneticLattice([d, h, d])
+    >>> converted = convert_cors2dipoles(lat, [h], energy=1.)
+    >>> isinstance(converted.sequence[1], ocl.Bend)
+    True
     """
-    Function converts correctors with nonzero angles to dipoles
-
-    :param lat: MagneticLattice
-    :param cor_list: list of correctors
-    :param energy: beam energy
-    :return: new MagneticLattice
-    """
-
-    # track a particle through lattice with correctors
-    plist = lattice_track(lat, Particle(E=energy))
-    splist = np.array([p.s for p in plist])
-
-    # calculate edge positions for all elements
-    L = 0.
-    for elem in lat.sequence:
-        elem.s0 = L
-        L += elem.l
-        elem.s1 = L
-
-    # create dipoles
-    dipoles = []
+    selected: dict[int, Hcor | Vcor] = {}
     for corr in cor_list:
-        scor = [corr.s0, corr.s1]
-        ins1 = [np.argmin(np.abs(splist - sbpm)) for sbpm in scor]
+        if not isinstance(corr, (Hcor, Vcor)):
+            raise TypeError("Pass Hcor or Vcor objects directly to convert_cors2dipoles().")
+        selected[lat.resolve_element_index(corr)] = corr
+    particles = lattice_track(lat, Particle(E=energy))
+    sequence = list(lat.sequence)
+    for index, corr in selected.items():
+        # Snapshot 0 is the lattice entrance. Consecutive snapshots also
+        # distinguish a thin kick from its neighbours at the same s.
+        entrance, exit_ = particles[index], particles[index + 1]
         if isinstance(corr, Hcor):
-            p_str = "px"
-            tilt = 0.
+            e1, e2, tilt = entrance.px, exit_.px, 0.
         else:
-            p_str = "py"
-            tilt = np.pi/2
-        edges = []
-        for i in range(2):
-            edges.append(plist[ins1[i]].__dict__[p_str])
-        dipoles.append(Bend(l=corr.l, angle=corr.angle, e1=edges[0], e2=edges[1], tilt=tilt, eid=corr.id))
-
-    # create new sequence with substituted correctors by dipoles
-    seq = []
-    for i, elem in enumerate(lat.sequence):
-        if elem in cor_list:
-            for d in dipoles:
-                if elem.id == d.id:
-                    seq.append(d)
-        else:
-            seq.append(elem)
-    lat_new = MagneticLattice(seq)
-
-    return lat_new
+            e1, e2, tilt = entrance.py, exit_.py, np.pi / 2.
+        sequence[index] = Bend(l=corr.l, angle=corr.angle, e1=e1, e2=e2, tilt=tilt, eid=corr.id)
+    return MagneticLattice(sequence, method={})

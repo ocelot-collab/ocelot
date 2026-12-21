@@ -214,10 +214,20 @@ For `transfer_maps`, pass the energy at the selected start (`q.exit` here).
 The latter includes second-order feed-down when present. Both include plain
 start and stop elements in full.
 
-APIs that accept only an element object and require one lattice position raise
-`ValueError` when that instance is repeated instead of silently choosing its
-first or last occurrence. Element IDs are not used for this check because IDs
-need not be unique.
+For a branch in `MachineLayout`, use `anchor_element_id=second_d` to inherit
+the position and orientation at the second drift's centre. A string such
+as `"Q"` selects the exit of a unique ID. Legacy matching also accepts
+observations for `->` references and both endpoints of a `delta` constraint.
+
+Use distinct objects for each selected BPM or corrector in `Orbit`, each
+corrector passed to `convert_cors2dipoles` and the four dipoles of a bunch
+compressor. These routines need one physical placement per selected object.
+Reusing a selected object raises `ValueError`. Give devices unique IDs when
+addressing response matrix rows or columns by name.
+
+For photon propagation, `OpticsLine` includes both boundary elements.
+Each boundary object must occur once, even when elements within the line
+are shared.
 
 `navi.activate_apertures(start=first, stop=last)` includes `first` and
 excludes `last`. Plain boundaries and selected apertures must be unique.

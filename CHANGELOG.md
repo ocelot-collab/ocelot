@@ -83,6 +83,13 @@ Versioning is date based: `YY.MM.patch`.
 
 ### Fixed
 
+- `MachineLayout.survey()` rejects ambiguous anchor IDs. Use an observation
+  such as `d.centre(occurrence=1)` to select the exact branch point.
+- Orbit correction, corrector conversion and bunch compressor geometry
+  now reject repeated selected devices before changing their state.
+  Corrector conversion distinguishes consecutive kicks at the same position.
+- Legacy matching requires unique `->` references and `delta` endpoints.
+  Photon `OpticsLine` rejects repeated start or stop objects.
 - `Navigator.activate_apertures()` now raises `ValueError` for repeated
   `start` or `stop` objects. It validates all selected aperture locations
   before registering any cuts.

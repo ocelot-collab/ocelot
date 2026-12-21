@@ -1,21 +1,78 @@
+"""Place connected beamlines in a common laboratory coordinate system."""
+
+from typing import Any, TypeAlias, TypedDict
+
 import numpy as np
+
 from ocelot.cpbd.magnetic_lattice import MagneticLattice
+from ocelot.cpbd.observation import Observation, ResolvedObservation
+
+
+_Survey: TypeAlias = list[dict[str, Any]]
+_Anchor: TypeAlias = str | int | Observation
+
+
+def _resolve_anchor(lattice: MagneticLattice, anchor: _Anchor) -> ResolvedObservation:
+    """Resolve a parent face while preserving the original ID lookup.
+
+    A bare integer is an element ID. Only a value wrapped in an observation,
+    such as ``Observation(1, "exit")``, uses the integer as a sequence index.
+    """
+    if isinstance(anchor, Observation):
+        return lattice.resolve_observation(anchor)
+    indices = [i for i, element in enumerate(lattice.sequence) if element.id == anchor]
+    if not indices:
+        raise ValueError(f"Element ID {anchor!r} is missing from the parent lattice.")
+    if len(indices) > 1:
+        raise ValueError(f"Element ID {anchor!r} appears at indices {indices}. Select a face with an Observation.")
+    return indices[0], "exit"
+
+
+class _Line(TypedDict):
+    """Beamline registration kept until its parent has been surveyed."""
+
+    name: str
+    lattice: MagneticLattice
+    parent: str | None
+    anchor: _Anchor | None
 
 
 class MachineLayout:
-    def __init__(self):
-        # List of beamlines with metadata
-        # Structure: {'name': str, 'lattice': MagneticLattice, 'parent_name': str, 'anchor_element_id': str}
-        self.lines = []
-        self._surveys = {}  # Cache for calculated surveys {name: survey_list}
+    """Survey one or more beamlines joined at selected positions."""
 
-    def add_line(self, name, lattice, parent_name=None, anchor_element_id=None):
-        """
-        Adds a beamline to the facility.
-        :param name: Unique name for this line (e.g. 'injector', 'dump_line')
-        :param lattice: The MagneticLattice object
-        :param parent_name: Name of the line this one branches FROM. None if it's the root.
-        :param anchor_element_id: The ID of the element in the parent line AFTER which this line starts.
+    def __init__(self) -> None:
+        """Start with no registered lines or cached exit surveys."""
+        self.lines: list[_Line] = []
+        self._surveys: dict[str, _Survey] = {}
+
+    def add_line(
+        self,
+        name: str,
+        lattice: MagneticLattice,
+        parent_name: str | None = None,
+        anchor_element_id: _Anchor | None = None,
+    ) -> None:
+        """Register a beamline and optionally attach it to a parent line.
+
+        Each line needs a unique name. A root line starts at the laboratory
+        origin. For a child, supply the parent name and a position in the
+        parent lattice. A string or integer ID selects a unique element's exit.
+        An observation selects an exact face and, if needed, a zero-based
+        occurrence. Anchors are resolved during ``survey()``, so registration
+        order does not matter.
+
+        Examples
+        --------
+        >>> import ocelot as ocl
+        >>> from ocelot.cpbd.layout import MachineLayout
+        >>> drift = ocl.Drift(l=2., eid="D")
+        >>> layout = MachineLayout()
+        >>> layout.add_line("main", ocl.MagneticLattice([drift, drift]))
+        >>> branch = ocl.MagneticLattice([ocl.Drift(l=1.)])
+        >>> layout.add_line("branch", branch, parent_name="main",
+        ...                 anchor_element_id=drift.centre(occurrence=1))
+        >>> float(layout.survey()["branch"][0]["Z"])
+        3.0
         """
         self.lines.append({
             'name': name,
@@ -24,18 +81,20 @@ class MachineLayout:
             'anchor': anchor_element_id
         })
 
-    def survey(self):
-        """
-        Computes surveys for all lines in parent-first order (independent of add_line order).
+    def survey(self) -> dict[str, _Survey]:
+        """Compute global positions and orientations in parent-first order.
+
+        Return one list per line name. Record zero is the line entrance.
+        Record ``i + 1`` is the exit of element ``i``. A child inherits the
+        position in metres and the local frame at the selected parent face.
+        For example, ``layout.survey()["branch"][0]["r_end"]`` is the
+        child's entrance position in laboratory coordinates.
+
+        An absent or ambiguous anchor, duplicate name, missing parent or
+        cyclic dependency raises ``ValueError``.
         """
         self._surveys = {}
-
-        def get_angles_from_W(W):
-            xpd, ypd, zpd = W[0, 2], W[1, 2], W[2, 2]
-            phi = np.arcsin(np.clip(ypd, -1.0, 1.0))
-            theta = np.arctan2(xpd, zpd)
-            psi = np.arctan2(W[1, 0], W[1, 1])
-            return theta, phi, psi
+        midpoints: dict[str, _Survey] = {}
 
         # Index by name and validate uniqueness
         by_name = {}
@@ -59,8 +118,7 @@ class MachineLayout:
 
                 # Root line: compute immediately
                 if parent is None:
-                    mid, end = lat.survey(X0=0, Y0=0, Z0=0, theta0=0, phi0=0, psi0=0)
-                    self._surveys[name] = end
+                    midpoints[name], self._surveys[name] = lat.survey()
                     remaining.remove(name)
                     progressed = True
                     continue
@@ -69,27 +127,24 @@ class MachineLayout:
                 if parent not in self._surveys:
                     continue  # can't do this one yet
 
-                parent_survey = self._surveys[parent]
+                if anchor is None:
+                    raise ValueError(f"Child line '{name}' needs an anchor in parent line '{parent}'.")
+                try:
+                    index, face = _resolve_anchor(by_name[parent]["lattice"], anchor)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid anchor for '{name}' in parent line '{parent}': {exc}") from exc
 
-                # Find anchor node in parent
-                anchor_node = next(
-                    (p for p in parent_survey if p["element"] and p["element"].id == anchor),
-                    None
+                # Both survey tables include the origin at index zero. An
+                # element starts in the exit frame of its predecessor.
+                if face == "centre":
+                    point = midpoints[parent][index + 1]
+                else:
+                    point = self._surveys[parent][index + (face == "exit")]
+
+                midpoints[name], self._surveys[name] = lat.survey(
+                    X0=point["X"], Y0=point["Y"], Z0=point["Z"],
+                    theta0=point["THETA"], phi0=point["PHI"], psi0=point["PSI"],
                 )
-                if anchor_node is None:
-                    raise ValueError(f"Anchor '{anchor}' not found in parent line '{parent}' for child '{name}'")
-
-                # Start from parent's anchor exit
-                start_V = anchor_node["r_end"]
-                start_W = anchor_node["W"]
-
-                th0, ph0, ps0 = get_angles_from_W(start_W)
-
-                mid, end = lat.survey(
-                    X0=float(start_V[0]), Y0=float(start_V[1]), Z0=float(start_V[2]),
-                    theta0=float(th0), phi0=float(ph0), psi0=float(ps0)
-                )
-                self._surveys[name] = end
                 remaining.remove(name)
                 progressed = True
 
@@ -111,15 +166,19 @@ class MachineLayout:
 
         return self._surveys
 
-    def check_interferences(self, min_distance=0.1):
-        """
-        Checks for collisions between different beamlines.
-        :param min_distance: Minimum allowed distance [m] used if element width is 0.
-        :return: List of collisions
+    def check_interferences(
+        self, min_distance: float = 0.1,
+    ) -> list[tuple[str, str, str, str, float]]:
+        """Find overlaps between elements on different surveyed lines.
+
+        Call ``layout.survey()`` first. For example, ``layout.check_interferences(0.1)``
+        uses 0.1 m as the width of an element with no positive width.
+        Each result contains both line names paired with their element IDs,
+        followed by the closest distance between the segments in metres.
         """
         collisions = []
 
-        all_elements = []
+        all_elements: list[dict[str, Any]] = []
         for line_name, survey_data in self._surveys.items():
             for item in survey_data:
                 # Skip zero-length markers

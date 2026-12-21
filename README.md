@@ -197,7 +197,7 @@ follows the exit edge. A thin element's centre is its exit.
 seed = ocl.Twiss(E=1.0, beta_x=10.0, beta_y=12.0)
 second_d = d.centre(occurrence=1)
 points = ocl.twiss(lat, seed, observations=[q.entrance, q.centre, q.exit, second_d])
-R = lat.design_transfer_matrix(entrance_energy=seed.E, start=q.exit, stop=second_d)
+R = lat.first_order_transfer_matrix(energy=seed.E, start=q.exit, stop=second_d)
 B, R_map, T = lat.transfer_maps(energy=points[2].E, start=q.exit, stop=second_d)
 ```
 
@@ -208,10 +208,11 @@ or ID. Twiss samples retain the requested order, even for multiple thin
 elements at the same longitudinal position. A thick `Matrix` has no known
 interior transport, so selecting its centre raises `ValueError`.
 
-`design_transfer_matrix` uses first-order design optics and the energy at
-the lattice entrance. `transfer_maps` takes the energy at the selected start
-and includes second-order feed-down when present. Both include plain start
-and stop elements in full.
+Both methods take `energy` in GeV. For `first_order_transfer_matrix`, pass the
+energy at the lattice entrance. Ocelot accounts for upstream acceleration.
+For `transfer_maps`, pass the energy at the selected start (`q.exit` here).
+The latter includes second-order feed-down when present. Both include plain
+start and stop elements in full.
 
 APIs that accept only an element object and require one lattice position raise
 `ValueError` when that instance is repeated instead of silently choosing its

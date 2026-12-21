@@ -21,8 +21,8 @@ Versioning is date based: `YY.MM.patch`.
 
 - Added `element.entrance`, `element.centre` and `element.exit` observations
   for optics, transport, matching and process scheduling. Reused elements
-  accept a zero-based occurrence. `MagneticLattice.design_transfer_matrix()`
-  gives first-order transport using the lattice entrance energy.
+  accept a zero-based occurrence. `MagneticLattice.first_order_transfer_matrix()`
+  uses the reference energy at the lattice entrance.
 - Added RF voltage scans over selected cavities for dispersion measurements.
 - Added zero-length `SRot` and `YRot` elements for EuXFEL surveys. They rotate
   the downstream frame about the local longitudinal and vertical axes,

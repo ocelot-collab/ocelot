@@ -20,6 +20,7 @@ def test_observation_annotations_are_available_to_runtime_documentation() -> Non
     boundary = OpticElement | Observation | None
     assert get_type_hints(MagneticLattice.__init__)["start"] == boundary
     assert get_type_hints(MagneticLattice.transfer_maps)["stop"] == boundary
+    assert get_type_hints(MagneticLattice.first_order_transfer_matrix)["energy"] is float
 
 
 def test_observation_selector_and_occurrence_are_lattice_relative() -> None:
@@ -67,7 +68,7 @@ def test_invalid_and_reversed_ranges_and_unknown_matrix_interior() -> None:
     """Apply identical resolution rules to design and polynomial transport."""
     d, m = Drift(l=1.), Matrix(l=1., eid="M")
     lat = MagneticLattice([d, m])
-    for calculate in (lat.transfer_maps, lat.design_transfer_matrix):
+    for calculate in (lat.transfer_maps, lat.first_order_transfer_matrix):
         for start in [Observation(2, "exit"), Observation("absent", "exit"),
                       d.exit(occurrence=1), Drift(eid=d.id).entrance]:
             with pytest.raises(ValueError):
@@ -92,11 +93,11 @@ def test_ordered_thin_maps_and_identity_intervals() -> None:
     for start, stop, expected in [(a, b, q.r), (b, c, np.eye(6)), (a, e, q.r @ q.r),
                                   (a, q.centre(occurrence=0), q.r), (b, b, np.eye(6)),
                                   (d1.centre, d1.centre, np.eye(6))]:
-        np.testing.assert_array_equal(lat.design_transfer_matrix(1., start, stop), expected)
+        np.testing.assert_array_equal(lat.first_order_transfer_matrix(1., start, stop), expected)
         offset, r, tensor = lat.transfer_maps(1., start=start, stop=stop)
         np.testing.assert_array_equal(r, expected)
         assert not offset.any() and not tensor.any()
-    r = lat.design_transfer_matrix(1., start=d1.centre, stop=d2.centre)
+    r = lat.first_order_transfer_matrix(1., start=d1.centre, stop=d2.centre)
     np.testing.assert_allclose(r[:2, :2], [[0, 1], [-1, 0]], atol=1e-14)
     np.testing.assert_allclose(r[2:4, 2:4], [[2, 3], [1, 2]], atol=1e-14)
     assert lat.transfer_maps(1., True, d1.centre, d2.centre)[-1] == [1., 1., 1., 2.]
@@ -137,7 +138,12 @@ def test_standalone_centre_cuts_retain_fields_and_do_not_mutate_the_source() -> 
 
 
 def test_upstream_acceleration_and_segment_energy_conventions() -> None:
-    """Check R56 after acceleration against the analytical drift result."""
+    """Both APIs accept energy in GeV, with different reference points after RF.
+
+    The first-order matrix advances the entrance energy to the drift.
+    The polynomial map takes the energy already reached at the drift.
+    Check both against the analytical R56 for the remaining two metres.
+    """
     cavity = Cavity(l=.4, v=.05, phi=26., freq=1.3e9)
     d = Drift(l=4.)
     lat = MagneticLattice([cavity, d])
@@ -146,10 +152,11 @@ def test_upstream_acceleration_and_segment_energy_conventions() -> None:
     expected = np.eye(6)
     expected[0, 1] = expected[2, 3] = 2.
     expected[4, 5] = -2. / ((local / m_e_GeV)**2 - 1.)
-    design = lat.design_transfer_matrix(entrance_energy=e0, start=d.centre, stop=d)
+    design = lat.first_order_transfer_matrix(energy=e0, start=d.centre, stop=d.exit)
+    _, linear, _ = lat.transfer_maps(energy=local, start=d.centre, stop=d.exit)
     np.testing.assert_allclose(design, expected, rtol=1e-13)
-    np.testing.assert_allclose(lat.transfer_maps(local, start=d.centre)[1], expected, rtol=1e-13)
-    assert lat.transfer_maps(e0, start=d.centre)[1][4, 5] != pytest.approx(design[4, 5])
+    np.testing.assert_allclose(linear, expected, rtol=1e-13)
+    assert lat.transfer_maps(energy=e0, start=d.centre)[1][4, 5] != pytest.approx(design[4, 5])
 
 
 def test_short_drift_has_two_distinct_halves() -> None:
@@ -158,15 +165,15 @@ def test_short_drift_has_two_distinct_halves() -> None:
     lat = MagneticLattice([d], method={"global": SecondTM})
     for start, stop in [(d.entrance, d.centre), (d.centre, d.exit)]:
         assert lat.transfer_maps(1., start=start, stop=stop)[1][0, 1] == d.l / 2
-        assert lat.design_transfer_matrix(1., start=start, stop=stop)[0, 1] == d.l / 2
+        assert lat.first_order_transfer_matrix(1., start=start, stop=stop)[0, 1] == d.l / 2
 
 
 def test_long_quadrupole_uses_its_native_half_map() -> None:
     """Avoid a poorly conditioned solve in the defocusing plane."""
     q = Quadrupole(l=30., k1=1.)
     lat = MagneticLattice([q])
-    right = lat.design_transfer_matrix(1., start=q.centre)
-    np.testing.assert_allclose(right, lat.design_transfer_matrix(1., stop=q.centre), rtol=1e-14)
+    right = lat.first_order_transfer_matrix(1., start=q.centre)
+    np.testing.assert_allclose(right, lat.first_order_transfer_matrix(1., stop=q.centre), rtol=1e-14)
 
 
 @pytest.mark.parametrize("method", [TransferMap, SecondTM])
@@ -185,9 +192,9 @@ def test_split_maps_keep_edges_rf_phase_and_rotation(
     e0 = .13
     mid_energy = e0 + sum(tm.get_delta_e() for tm in element.first_order_tms) / 2
     maps = tuple(element.tms)
-    full = lat.design_transfer_matrix(e0)
-    left = lat.design_transfer_matrix(e0, stop=element.centre)
-    right = lat.design_transfer_matrix(e0, start=element.centre)
+    full = lat.first_order_transfer_matrix(e0)
+    left = lat.first_order_transfer_matrix(e0, stop=element.centre)
+    right = lat.first_order_transfer_matrix(e0, start=element.centre)
     np.testing.assert_allclose(right @ left, full, atol=1e-13)
     _, rs, _, s = lat.transfer_maps(e0, True, stop=element.centre)
     assert s == ([0.] if element.has_edge else []) + [element.l / 2]
@@ -204,11 +211,11 @@ def test_design_matrix_follows_first_order_perturbations_without_steering_feeddo
     sext = Sextupole(l=.2, k2=10.)
     quad = Quadrupole(l=.3, k1=1.5, tilt=.2)
     lat = MagneticLattice([cor, Drift(l=1.), sext, quad], method={"global": SecondTM})
-    assert lat.design_transfer_matrix(1., stop=sext.exit)[1, 0] == 0.
+    assert lat.first_order_transfer_matrix(1., stop=sext.exit)[1, 0] == 0.
     assert lat.transfer_maps(1., stop=sext.exit)[1][1, 0] == pytest.approx(-.0022)
     perturbations = np.column_stack((np.zeros(6), np.eye(6) * 1e-5))
     for elem in lat.sequence:
         for tm in elem.first_order_tms:
             tm.map_function(perturbations, 1.)
     observed = (perturbations[:, 1:] - perturbations[:, :1]) / 1e-5
-    np.testing.assert_allclose(lat.design_transfer_matrix(1., cor.entrance, quad.exit), observed, atol=1e-13)
+    np.testing.assert_allclose(lat.first_order_transfer_matrix(1., cor.entrance, quad.exit), observed, atol=1e-13)

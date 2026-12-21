@@ -230,7 +230,7 @@ def _half_element(element: OpticElement) -> OpticElement:
     if type(element) not in uniform_elements or element.mag_field is not None:
         raise ValueError(
             f"Cannot represent the centre cut of {type(element).__name__} '{element.id}' "
-            "as a standalone half element. Use transfer_maps or design_transfer_matrix."
+            "as a standalone half element. Use transfer_maps or first_order_transfer_matrix."
         )
     half = deepcopy(element)
     half.l /= 2
@@ -698,16 +698,17 @@ class MagneticLattice:
         LatticeIO.save_lattice(self, twiss0=twiss0, file_name=file_name, remove_rep_drifts=remove_rep_drifts,
                                power_supply=power_supply)
 
-    def design_transfer_matrix(
-        self, entrance_energy: float, start: _Boundary = None, stop: _Boundary = None,
+    def first_order_transfer_matrix(
+        self, energy: float, start: _Boundary = None, stop: _Boundary = None,
     ) -> _FloatArray:
         """Return the 6 × 6 first-order design matrix between two positions.
 
         Parameters
         ----------
-        entrance_energy
-            Reference energy in GeV at the lattice entrance. Upstream RF
-            sections advance it to the selected start.
+        energy
+            Reference energy in GeV **at the lattice entrance**, even when
+            ``start`` is downstream. The lattice accounts for upstream RF
+            energy changes. ``transfer_maps`` takes the energy at ``start``.
         start, stop
             Observations, plain elements, or ``None`` for the outer lattice
             boundaries. A plain start denotes its entrance and a plain stop
@@ -719,9 +720,9 @@ class MagneticLattice:
             Matrix acting on columns ordered as (x, px, y, py, tau, p).
             Identical resolved faces give the identity. Passing the same
             plain element twice includes that element in full.
-            The first-order design maps
-            follow ordinary Twiss propagation even with SecondTM tracking.
-            Use ``transfer_maps`` for feed-down from upstream steering.
+            The matrix follows ordinary Twiss propagation even with SecondTM
+            tracking. Use ``transfer_maps`` for feed-down from steering
+            inside the selected range.
 
         Raises
         ------
@@ -734,8 +735,9 @@ class MagneticLattice:
         >>> import ocelot as ocl
         >>> d = ocl.Drift(l=2.)
         >>> lat = ocl.MagneticLattice([d, d])
-        >>> r = lat.design_transfer_matrix(entrance_energy=1., start=d.exit(occurrence=0),
-        ...                               stop=d.centre(occurrence=1))
+        >>> r = lat.first_order_transfer_matrix(
+        ...     energy=1., start=d.exit(occurrence=0), stop=d.centre(occurrence=1)
+        ... )
         >>> float(r[0, 1])
         1.0
         """
@@ -743,7 +745,6 @@ class MagneticLattice:
         matrix = np.eye(6)
         if begin == end:
             return matrix
-        energy = entrance_energy
         for element in self.sequence[:begin]:
             for tm in element.first_order_tms:
                 energy += tm.get_delta_e()
@@ -785,7 +786,8 @@ class MagneticLattice:
         energy
             Reference energy in GeV **at the selected start**. Include any
             upstream energy gain, including the first half of a cavity
-            when starting at its centre.
+            when starting at its centre. For first-order optics using the
+            energy at the lattice entrance, use ``first_order_transfer_matrix``.
         output_at_each_step
             Collect cumulative maps after every body and edge, in beam order.
         start, stop

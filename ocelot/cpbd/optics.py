@@ -58,7 +58,7 @@ def lattice_transfer_map(
     on ``lattice.B``, ``lattice.R``, ``lattice.T`` and ``lattice.T_sym``.
     Steering into a nonlinear element can change the linear coefficient
     when using ``SecondTM``. For first-order design optics with energy at
-    the lattice entrance, use `MagneticLattice.design_transfer_matrix`.
+    the lattice entrance, use ``MagneticLattice.first_order_transfer_matrix``.
 
     Examples
     --------

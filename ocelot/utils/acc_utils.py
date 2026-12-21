@@ -2,7 +2,7 @@ from __future__ import annotations
 
 __author__ = 'Sergey Tomin'
 
-from typing import Any, Callable, Dict, List, Tuple, Type, Union
+from typing import Any, Callable, Dict, List, Tuple, Type, TypeVar, Union
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -11,6 +11,10 @@ import copy
 
 from ocelot.common.globals import Z0, m_e_GeV, speed_of_light
 from ocelot.cpbd.beam import SliceParameters, Twiss, s_to_cur
+from ocelot.cpbd.elements import Bend, RBend, SBend
+from ocelot.cpbd.magnetic_lattice import MagneticLattice
+
+_Dipole = TypeVar("_Dipole", bound=Bend | RBend | SBend)
 
 
 def RTU_56(LB, LD, r, m):
@@ -647,87 +651,63 @@ def passive_streaker_resolutions(dipole_kick, quad_kick, R, tw, kick="vert", emi
 
 
 class BunchCompressorUpdate:
+    """Prepare a four-dipole C-shaped bunch compressor for radius changes.
+
+    Each dipole must identify one placement in the lattice. Distinct objects
+    may share an element ID. The two adjustable shoulders lie between magnets
+    one and two and between magnets three and four in beam order.
+
+    Examples
+    --------
+    Dipoles can be supplied out of order. Prepare both shoulders and set a
+    bending radius of 12 metres.
+
+    .. code-block:: python
+
+        compressor = BunchCompressorUpdate(lat, [b3, b1, b4, b2])
+        compressor.update(rho=12.)
     """
-    Class that encapsulates the update logic for a bunch compressor in a MagneticLattice.
 
-    The bunch compressor is assumed to have a C-shaped configuration formed by exactly four dipoles.
-    Between the first and second dipoles, as well as between the third and fourth dipoles, there are
-    drift segments (shoulders) whose lengths need to be updated in proportion to a new bending radius.
-    """
+    def __init__(self, lattice: MagneticLattice, dipoles: list[_Dipole]) -> None:
+        """Sort the dipole list in place and isolate the two shoulder regions.
 
-    def __init__(self, lattice, dipoles):
-        """
-        Initializes the BunchCompressor object.
+        The lattice receives one independent copy per shoulder element so
+        adjusting a reused drift leaves its other placements unchanged. Each
+        selected magnet receives its entrance distance in metres as ``s_pos``.
 
-        :param lattice: MagneticLattice object containing an ordered list of beamline elements in its
-                        'sequence' attribute.
-        :param dipoles: List of four dipole objects that form the bunch compressor.
-        :raises ValueError: If the number of dipoles is not four.
+        Raises
+        ------
+        ValueError
+            If the selection has fewer or more than four entries, repeats a
+            dipole, includes a missing or multiply placed magnet, or supplies
+            anything other than a ``Bend``, ``RBend`` or ``SBend``. Updates modify
+            the magnet itself, so selecting one occurrence cannot isolate it
+            from other uses. Validation precedes changes to the caller's list,
+            the lattice and its elements.
         """
         if len(dipoles) != 4:
             raise ValueError("Bunch compressor requires exactly 4 dipoles.")
+        if not all(isinstance(magnet, (Bend, RBend, SBend)) for magnet in dipoles):
+            raise ValueError("Pass dipole objects directly (Bend, RBend or SBend).")
+        indices = [lattice.resolve_element_index(magnet) for magnet in dipoles]
+        if len(set(indices)) != 4:
+            raise ValueError("Bunch compressor requires four distinct dipole objects.")
+
+        # Use sequence order even when two entrance coordinates coincide.
+        ordered = sorted(zip(indices, dipoles), key=lambda pair: pair[0])
+        first, second, third, fourth = (index for index, _ in ordered)
+        sequence = lattice.sequence
+        self.left_shoulder = [copy.deepcopy(elem) for elem in sequence[first + 1:second]]
+        self.right_shoulder = [copy.deepcopy(elem) for elem in sequence[third + 1:fourth]]
+
+        for index, magnet in ordered:
+            magnet.s_pos = sum(elem.l for elem in sequence[:index])
+        dipoles[:] = [magnet for _, magnet in ordered]
         self.lattice = lattice
         self.dipoles = dipoles
-
-        # Sort dipoles based on their position in the lattice.
-        self._sort_dipoles()
-
-        # Identify the drift segments (shoulders) between dipoles.
-        self.left_shoulder, self.right_shoulder = self._get_bc_shoulders()
-
-    def _sort_dipoles(self):
-        """
-        Computes the longitudinal positions (s_pos) of dipoles based on the lattice sequence and
-        sorts the dipoles in ascending order of position.
-        """
-        position = 0.0
-        for elem in self.lattice.sequence:
-            if elem in self.dipoles:
-                elem.s_pos = position
-            position += elem.l
-
-        # Sort the dipoles list in-place using their computed s_pos values.
-        self.dipoles.sort(key=lambda d: d.s_pos)
-
-    def _get_bc_shoulders(self):
-        """
-        Identifies and returns the drift segments (“shoulders”) in the bunch compressor.
-
-        The left shoulder is defined as the drift elements between the first and second dipoles;
-        the right shoulder is defined as the drift elements between the third and fourth dipoles.
-        For each drift element in these regions, a deep copy is made in the lattice so that subsequent
-        modifications do not affect the original element.
-
-        :return: A tuple (left_shoulder, right_shoulder) where each is a list of drift elements.
-        """
-        left_shoulder = []
-        right_shoulder = []
-        left_active = False
-        right_active = False
-
-        for i, elem in enumerate(self.lattice.sequence):
-            # Switch left shoulder flag on/off when encountering the first and second dipoles.
-            if elem == self.dipoles[0]:
-                left_active = True
-            elif elem == self.dipoles[1]:
-                left_active = False
-
-            # Switch right shoulder flag on/off when encountering the third and fourth dipoles.
-            if elem == self.dipoles[2]:
-                right_active = True
-            elif elem == self.dipoles[3]:
-                right_active = False
-
-            if left_active and elem != self.dipoles[0]:
-                copied_elem = copy.deepcopy(elem)
-                self.lattice.sequence[i] = copied_elem
-                left_shoulder.append(copied_elem)
-            if right_active and elem != self.dipoles[2]:
-                copied_elem = copy.deepcopy(elem)
-                self.lattice.sequence[i] = copied_elem
-                right_shoulder.append(copied_elem)
-
-        return left_shoulder, right_shoulder
+        sequence[first + 1:second] = self.left_shoulder
+        sequence[third + 1:fourth] = self.right_shoulder
+        lattice._refresh_element_lookup()
 
     def _update_shoulder_drifts(self, new_total_drift_length):
         """

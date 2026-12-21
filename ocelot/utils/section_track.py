@@ -4,12 +4,14 @@ S.Tomin. XFEL/DESY. 2017
 """
 
 import os
+from collections.abc import Sequence
+
 import numpy as np
 
 from ocelot.cpbd.csr import CSR
 from ocelot.cpbd.physics_proc import BeamTransform, IBS, PhysProc, SmoothBeam
 from ocelot.cpbd.sc import LSC, SpaceCharge
-from ocelot.cpbd.elements import Cavity, TDCavity
+from ocelot.cpbd.elements import Bend, Cavity, RBend, SBend, TDCavity
 from ocelot.cpbd.elements.optic_element import OpticElement
 from ocelot.cpbd.observation import Observation
 from ocelot.cpbd.magnetic_lattice import MagneticLattice
@@ -20,6 +22,7 @@ from ocelot.cpbd.transformations.second_order import SecondTM
 from ocelot.cpbd.wake3D import Wake, WakeKick
 from ocelot.cpbd.beam import Twiss
 from ocelot.cpbd.io import load_particle_array, save_particle_array
+from ocelot.utils.acc_utils import BunchCompressorUpdate
 
 import copy
 
@@ -187,6 +190,8 @@ class SectionLattice:
 
 
 class SectionTrack:
+    dipoles: Sequence[Bend | RBend | SBend] | np.ndarray | None
+
     def __init__(self, data_dir, *args, **kwargs):
         # Store all kwargs passed during instantiation.
         # These will include both parameters from SectionLattice's direct pass-through
@@ -251,46 +256,40 @@ class SectionTrack:
         bt = BeamTransform(tws=self.tws0, remove_offsets=remove_offsets, bounds=bounds)
         self.add_physics_process(bt, self.lattice.sequence[0], self.lattice.sequence[0])
 
-    def bc_analysis(self):
-        # find positions
-        L = 0.
-        for elem in self.lattice.sequence:
+    def bc_analysis(self) -> None:
+        """Validate and order four dipoles and prepare both adjustable shoulders.
 
-            if elem in self.dipoles:
-                elem.s_pos = L
-            L += elem.l
-        self.dipoles = np.array(self.dipoles)
-        # sorting - put dipoles in right order
-        sort_index = np.argsort(np.array([d.s_pos for d in self.dipoles]))
-        #print(sort_index)
-        self.dipoles = self.dipoles[sort_index]
+        Supply four distinct ``Bend``, ``RBend`` or ``SBend`` objects in
+        ``self.dipoles``. Each must appear once in the section lattice. Reusing
+        drifts and assigning equal IDs to distinct magnets are both supported.
 
-        #self.bc_gap = self.dipoles[2].s_pos - self.dipoles[1].s_pos - self.dipoles[1].l
-        #print("bc_gap", self.bc_gap)
+        Examples
+        --------
+        Prepare the geometry for a later radius change.
+
+        .. code-block:: python
+
+            section.lattice = lat
+            section.dipoles = [b3, b4, b1, b2]
+            section.bc_analysis()
+        """
         self.get_bc_shoulders()
 
-    def get_bc_shoulders(self):
-        self.left_shoulder = []
-        self.right_shoulder = []
-        left_flag = False
-        right_flag = False
-        for i, elem in enumerate(self.lattice.sequence):
-            if elem == self.dipoles[0]:
-                left_flag = True
-            elif elem == self.dipoles[1]:
-                left_flag = False
+    def get_bc_shoulders(self) -> None:
+        """Isolate the two shoulder regions and compute relative element lengths.
 
-            if elem == self.dipoles[2]:
-                right_flag = True
-            elif elem == self.dipoles[3]:
-                right_flag = False
-
-            if left_flag and elem != self.dipoles[0]:
-                self.lattice.sequence[i] = copy.deepcopy(elem)
-                self.left_shoulder.append(self.lattice.sequence[i])
-            if right_flag and elem != self.dipoles[2]:
-                self.lattice.sequence[i] = copy.deepcopy(elem)
-                self.right_shoulder.append(self.lattice.sequence[i])
+        The shared compressor analysis validates all four dipoles before any
+        mutation. It records their entrance distances in metres and copies
+        each shoulder placement. The section keeps the ordered dipoles, the
+        left shoulder length in metres and each element's length fraction.
+        Calling ``section.bc_analysis()`` performs this preparation.
+        """
+        if self.lattice is None or self.dipoles is None:
+            raise ValueError("Set the section lattice and four dipoles before compressor analysis.")
+        compressor = BunchCompressorUpdate(self.lattice, list(self.dipoles))
+        self.dipoles = np.array(compressor.dipoles)
+        self.left_shoulder = compressor.left_shoulder
+        self.right_shoulder = compressor.right_shoulder
 
         self.bc_gap_left = np.sum([d.l for d in self.left_shoulder])
         right_len = np.sum([d.l for d in self.right_shoulder])

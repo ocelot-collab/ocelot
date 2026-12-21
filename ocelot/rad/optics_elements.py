@@ -9,6 +9,8 @@ class OpticsElement:
     Parent class Optics element
     :param eid: element id, (for example 'KB')  
     """
+    mesh: int  # Assigned by OpticsLine.estimate_mesh().
+
     def __init__(self, eid=None):
         self.eid = eid
         

@@ -1,57 +1,89 @@
-from copy import deepcopy
+"""Ordered photon beamlines and the masks used for wave propagation."""
+
 import logging
-import numpy as np
+from collections.abc import Iterator, Sequence
+from typing import TypeAlias, Union
 
 from ocelot.rad.transfer_function import (
     ApertureEllipsMask, ApertureRectMask, LensMask, Mask, MirrorMask, PhaseDelayMask, PropMask,
     Prop_mMask,
 )
 from ocelot.rad.optics_elements import (
-    ApertureEllips, ApertureRect, DispersiveSection, FreeSpace, ImperfectMirrorSurface, ThinLens,
+    ApertureEllips, ApertureRect, DispersiveSection, FreeSpace, ImperfectMirrorSurface, OpticsElement, ThinLens,
 )
 
-from ocelot.common.ocelog import ind_str
 _logger = logging.getLogger(__name__)
 
-flatten = lambda *n: (e for a in n
-                      for e in (flatten(*a) if isinstance(a, (tuple, list)) else (a,)))
+_LinePart: TypeAlias = Union[OpticsElement, Sequence["_LinePart"]]
 
-class OpticsLine():
-    def __init__(self, sequence, start=None, stop=None):
+
+def flatten(*items: _LinePart) -> Iterator[OpticsElement]:
+    """Yield elements from nested lists and tuples in propagation order."""
+    for item in items:
+        if isinstance(item, OpticsElement):
+            yield item
+        elif isinstance(item, (str, bytes)):
+            raise TypeError("An optics line requires element objects, not names.")
+        else:
+            yield from flatten(*item)
+
+
+class OpticsLine:
+    """Select an inclusive section of a photon beamline and prepare its masks.
+
+    An optics element can appear several times inside the line. A boundary
+    must identify one placement by object identity. Use separate instances
+    for identical components that need to serve as different boundaries.
+
+    Examples
+    --------
+    >>> space = FreeSpace(l=1.)
+    >>> lens = ThinLens(fx=2.)
+    >>> line = OpticsLine([space, lens, space], start=lens)
+    >>> line.sequence == [lens, space]
+    True
+    """
+
+    def __init__(
+        self,
+        sequence: _LinePart,
+        start: OpticsElement | None = None,
+        stop: OpticsElement | None = None,
+    ) -> None:
+        """Resolve both boundaries in the flattened sequence before creating masks."""
         self.sequence = list(flatten(sequence))
         self.stop = stop
         self.start = start
-        
-        _logger.info(ind_str + 'beamline sequence {}'.format(self.sequence))
-        
         self.sequence = self.get_sequence_part(start, stop)
-        
         self.update_optics_masks()
-        
-    def get_sequence_part(self, start, stop):
-        try:
-            if start is not None:
-                id1 = self.sequence.index(start)
-            else:
-                id1 = 0 
 
-            _logger.info(ind_str + 'sequence the first element {} and its index {}'.format(self.start, id1))
+    def _boundary_index(self, element: OpticsElement, name: str) -> int:
+        """Find the only placement of a photon element and name the argument on error."""
+        indices = [i for i, candidate in enumerate(self.sequence) if candidate is element]
+        if not indices:
+            label = getattr(element, "eid", element)
+            raise ValueError(f"{name} element '{label}' is not present in the optics line.")
+        if len(indices) > 1:
+            raise ValueError(
+                f"{name} element '{element.eid}' appears at indices {indices}. "
+                "Use a distinct element instance for the boundary."
+            )
+        return indices[0]
 
-            if stop is not None:
-                id2 = self.sequence.index(stop) + 1
-                sequence = self.sequence[id1:id2]
-                _logger.info(ind_str + 'sequence the last element {} and its index {}'.format(self.start, id2))
-            else: 
-                sequence = self.sequence[id1:]
-                
-            _logger.info(ind_str + 'beamline sequence {}'.format(self.sequence))
-            
-        except:
-            _logger.error(ind_str + 'cannot construct sequence, element not found')
-            raise
-            
-        return sequence
-        
+    def get_sequence_part(
+        self, start: OpticsElement | None, stop: OpticsElement | None,
+    ) -> list[OpticsElement]:
+        """Return the elements from ``start`` through ``stop``, including both.
+
+        A boundary of ``None`` extends to the corresponding end of the line.
+        For example, ``line.get_sequence_part(None, lens)`` includes the lens.
+        A missing or repeated boundary object raises ``ValueError``. Different
+        elements may share an ID because the lookup uses object identity.
+        """
+        begin = 0 if start is None else self._boundary_index(start, "start")
+        end = len(self.sequence) if stop is None else self._boundary_index(stop, "stop") + 1
+        return self.sequence[begin:end]
+
     def update_optics_masks(self):
         for element in self.sequence:
 

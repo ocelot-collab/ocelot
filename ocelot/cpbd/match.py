@@ -60,19 +60,23 @@ def _constraint_faces(
     return locations
 
 
-def _reference_points(rules: _Rules) -> _References:
-    """Reserve a sample for every upstream location used by a two-point rule.
+def _reference_points(lat: MagneticLattice, rules: _Rules) -> _References:
+    """Validate upstream references and return empty sample slots for one trial.
 
-    Each trial starts with empty samples. A rule such as
-    ``["->", q.centre, 2.0]`` needs the value at the quadrupole centre
-    from that same trial, even if the centre has no target of its own.
+    In ``["->", q.centre, 2.0]``, the reference must identify one placement
+    even if ``q`` has no target of its own. Check each distinct reference
+    once before fitting. The optimizer copies the empty slots each trial
+    so a previous trial's Twiss values cannot satisfy a downstream rule.
     """
-    return {
+    references: _References = {
         rule[1]: None
         for conditions in rules.values()
         for rule in conditions.values()
         if isinstance(rule, list) and rule and rule[0] == "->"
     }
+    for reference in references:
+        lat.resolve_element_index(reference)
+    return references
 
 
 def _point_penalty(
@@ -280,6 +284,11 @@ def match(
         inequalities applied after every map. The experimental ``"delta"``
         constraint uses the second value minus the first, e.g.
         ``{q.entrance: ["mux", 0.], q.exit: ["mux", 0.], "val": 1., "weight": 100.}``.
+        Supply exactly two location keys in the delta dictionary. Each
+        endpoint and each ``->`` reference must identify one placement.
+        A plain element supplies the value after its final map and raises
+        ``ValueError`` if absent or repeated. Select a repeated element by
+        its zero-based occurrence.
     vars
         Knobs in optimizer order. Vary an element, a seed field such as
         ``[tw, "beta_x"]``, a tuple of quadrupoles sharing one strength,
@@ -307,11 +316,26 @@ def match(
 
         targets = {q.centre(occurrence=1): {"beta_x": 5.}}
         strengths = match(lat, targets, [q], tw, verbose=False)
+
+    To place a downstream marker 3 m after the first exit of a shared
+    drift ``d``, vary a separate drift between that exit and the marker::
+
+        targets = {end: {"s": ["->", d.exit(occurrence=0), 3.]}}
+        lengths = match(lat, targets, [gap], tw, verbose=False)
     """
 
     rules: _Rules = {
         key: value for key, value in constr.items() if isinstance(value, dict)
     }
+    empty_references = _reference_points(lat, rules)
+    delta = rules.get("delta")
+    if delta is not None:
+        endpoints = [key for key in delta if isinstance(key, (OpticElement, Observation))]
+        for endpoint in endpoints:
+            lat.resolve_element_index(endpoint)
+        if len(endpoints) != 2:
+            raise ValueError("A delta constraint requires exactly two element or observation keys.")
+        start, stop = endpoints
     total_len = constr.get("total_len")
 
     def errf(x: np.ndarray) -> float:
@@ -353,27 +377,22 @@ def match(
                 return weights('periodic')
             tw0 = deepcopy(tw_loc)
 
-        references = _reference_points(rules)
+        references = empty_references.copy()
         tw_loc.s = 0.
         locations = _constraint_faces(lat, constr, references)
         for index, element in enumerate(lat.sequence):
             for e, tw_loc in _element_points(index, element, tw_loc, locations):
-                if 'delta' in rules and e in rules['delta']:
-                    quantity = rules['delta'][e][0]
-                    rules['delta'][e][1] = getattr(tw_loc, quantity)
+                if delta is not None and e in delta:
+                    quantity = delta[e][0]
+                    delta[e][1] = getattr(tw_loc, quantity)
                 err += _point_penalty(e, tw_loc, rules, references, weights)
 
         if isinstance(total_len, (int, float)):
             err = err + weights('total_len') * (tw_loc.s - total_len) ** 2
 
-        if 'delta' in rules.keys():
-            delta_dict = rules['delta']
-            elems = []
-            for e in delta_dict.keys():
-                if isinstance(e, (OpticElement, Observation)):
-                    elems.append(e)
-            delta_err = delta_dict["weight"] * (delta_dict[elems[1]][1] - delta_dict[elems[0]][1] - delta_dict["val"])**2
-            err = err + delta_err
+        if delta is not None:
+            difference = delta[stop][1] - delta[start][1]
+            err += delta["weight"] * (difference - delta["val"]) ** 2
 
         if min_i5:
             # evaluating integral parameters
@@ -478,11 +497,13 @@ def match_beam(
         or drift lengths in place.
     constr
         Map elements or observations to dictionaries of envelope targets
-        such as ``{"beta_x": 5.}`` in metres. A plain element samples the
-        history nearest its entrance. Explicit observations measure at the
-        requested face, even between thin kicks at the same position.
-        For ``["->", earlier_face, offset]`` the reference must be sampled
-        first. A downstream explicit reference raises ``ValueError``.
+        such as ``{"beta_x": 5.}`` in metres. A plain element key samples the
+        history nearest the entrance of every placement. Observations
+        measure at the requested face, even between thin kicks at the
+        same position.
+        For ``["->", earlier_face, offset]`` the reference must identify one
+        placement and be sampled first. A missing or ambiguous reference
+        or a downstream explicit reference raises ``ValueError``.
     p_array, navi
         Initial bunch and navigator with the required physics processes.
         Each trial tracks a fresh bunch copy. When explicit faces are used,
@@ -511,12 +532,19 @@ def match_beam(
 
         targets = {lens.exit(occurrence=1): {"alpha_x": 0.}}
         strengths = match_beam(lat, targets, [q], p_array, navi)
+
+    Match the horizontal beta at a downstream marker to the value at
+    the first lens exit plus 2 m. Occurrences are zero-based::
+
+        targets = {end: {"beta_x": ["->", lens.exit(occurrence=0), 2.]}}
+        strengths = match_beam(lat, targets, [q], p_array, navi)
     """
     run_number = 1
 
     rules: _Rules = {
         key: value for key, value in constr.items() if isinstance(value, dict)
     }
+    empty_references = _reference_points(lat, rules)
     total_len = constr.get("total_len")
 
     def errf(x: np.ndarray) -> float:
@@ -557,7 +585,7 @@ def match_beam(
                 return weights('periodic')
             tw0 = deepcopy(tw_loc)
 
-        references = _reference_points(rules)
+        references = empty_references.copy()
         locations = _constraint_faces(lat, constr, references)
         for e, tw_loc in _beam_points(lat, navi, p_array0, locations, bounds, slice):
             err += _point_penalty(e, tw_loc, rules, references, weights)

@@ -39,7 +39,7 @@ def test_invalid_compressor_is_rejected_before_mutation(
 ) -> None:
     """Reject invalid dipoles before sorting, assigning positions or copying shoulders."""
     a, b, c, e = [Bend(l=.1, eid="B") for _ in range(4)]
-    drift = Drift(l=1.)
+    drift = Drift(l=1., eid="D")
     cell = [a, drift, b, drift, c, drift, e]
     requested: list[Bend | RBend | SBend] = [e, b, c, a]
     if problem == "reused":
@@ -54,7 +54,7 @@ def test_invalid_compressor_is_rejected_before_mutation(
         cell.extend([drift, e])
         requested[0] = cast(Bend, e.exit(occurrence=0))
     elif problem == "drift":
-        cell[-1] = Drift(l=1.)
+        cell[-1] = Drift(l=1., eid="D")
         requested[0] = cast(Bend, cell[-1])
     else:
         requested.pop()
@@ -71,7 +71,7 @@ def test_invalid_compressor_is_rejected_before_mutation(
 def test_same_id_dipoles_and_shared_drifts_remain_valid(section: bool, tmp_path: Path) -> None:
     """Use sequence order for equal IDs and isolate every adjustable drift placement."""
     a, b, c, e = [kind(l=.1, eid="B") for kind in (RBend, Bend, SBend, Bend)]
-    drift = Drift(l=1.)
+    drift = Drift(l=1., eid="D")
     lattice = MagneticLattice([a, drift, drift, b, drift, c, drift, e])
     geometry = _analyse(lattice, [c, e, a, b], section, tmp_path)
     assert geometry.dipoles is not None

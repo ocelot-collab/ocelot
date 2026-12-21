@@ -22,8 +22,8 @@ def _bunch() -> ParticleArray:
 
 def _fit_offset(first: Drift, second: Drift, reference: Drift | Observation, beam: bool) -> float:
     """Fit the final drift so the marker lies 3 m after the reference sample."""
-    knob = Drift(l=1.)
-    end = Marker()
+    knob = Drift(l=1., eid="GAP")
+    end = Marker(eid="END")
     lat = MagneticLattice([first, second, knob, end])
     targets = {end: {"s": ["->", reference, 3.]}}
     if beam:
@@ -58,7 +58,7 @@ def test_arrow_resolves_plain_reference_by_identity(beam: bool) -> None:
 @pytest.mark.parametrize("beam", [False, True])
 def test_arrow_selects_one_reference_face(beam: bool) -> None:
     """The distance from the first centre to the marker is 1.5 m plus the knob."""
-    shared = Drift(l=1.)
+    shared = Drift(l=1., eid="D")
     reference = shared.centre(occurrence=0)
     assert _fit_offset(shared, shared, reference, beam) == pytest.approx(1.5, abs=1e-3)
 
@@ -78,7 +78,7 @@ def test_delta_requires_two_unambiguous_endpoints(shared_first: bool) -> None:
 
 def test_delta_distinguishes_two_placements_of_one_drift() -> None:
     """The distance between successive exits equals the shared drift length."""
-    shared = Drift(l=1.)
+    shared = Drift(l=1., eid="D")
     lat = MagneticLattice([shared, shared])
     delta = {shared.exit(occurrence=0): ["s", 0.], shared.exit(occurrence=1): ["s", 0.],
              "val": 2., "weight": 1.}
@@ -89,7 +89,7 @@ def test_delta_distinguishes_two_placements_of_one_drift() -> None:
 
 def test_delta_requires_two_distinct_dictionary_keys() -> None:
     """Using the same key twice leaves only one endpoint in a Python dictionary."""
-    drift = Drift(l=1.)
+    drift = Drift(l=1., eid="D")
     lat = MagneticLattice([drift])
     delta = {drift: ["s", 0.], "val": 2., "weight": 1.}
     seed = Twiss(E=1., beta_x=1., beta_y=1.)
@@ -99,7 +99,7 @@ def test_delta_requires_two_distinct_dictionary_keys() -> None:
 
 def test_beam_direct_target_still_applies_at_every_placement() -> None:
     """The fit minimizes (L - 3)^2 + (2L - 3)^2 at both markers."""
-    knob, target = Drift(l=1.), Marker()
+    knob, target = Drift(l=1., eid="D"), Marker(eid="END")
     lat = MagneticLattice([knob, target, knob, target])
     fitted = match_beam(lat, {target: {"s": 3.}}, [knob], _bunch(), Navigator(lat), verbose=False)
     assert fitted[0] == pytest.approx(1.8, abs=1e-3)

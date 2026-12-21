@@ -17,10 +17,10 @@ def test_orbit_validates_all_devices_before_writing_positions(
     device: type[Monitor | Hcor | Vcor],
 ) -> None:
     """A later ambiguous device must not reset earlier BPM readings or positions."""
-    bpm, h = Monitor(), Hcor()
+    bpm, h = Monitor(eid="B"), Hcor(eid="H")
     bpm.x_ref = .003
     shared = device(eid="shared")
-    lattice = MagneticLattice([bpm, h, shared, Drift(l=1.), shared])
+    lattice = MagneticLattice([bpm, h, shared, Drift(l=1., eid="D"), shared])
     with pytest.raises(ValueError, match=r"shared.*indices \[2, 4\]"):
         Orbit(lattice)
     assert bpm.x_ref == .003
@@ -33,7 +33,7 @@ def test_bpm_filter_ignores_unselected_repeats_and_preserves_previous_selection(
     """Only matching BPM IDs require unique placements, even when refreshing the list."""
     shared, bpm = Monitor(eid="other"), Monitor(l=.2, eid="B")
     bpm.weight = .25
-    d = Drift(l=1.)
+    d = Drift(l=1., eid="D")
     orbit = Orbit(MagneticLattice([shared, d, bpm, d, shared]), empty=True)
     assert orbit.create_bpms(["B"]) == [bpm]
     assert (bpm.lat_inx, bpm.s, bpm.weight) == (2, 1.1, .25)
@@ -49,7 +49,7 @@ def test_corrector_filter_preserves_both_planes_when_selection_fails() -> None:
     """An ambiguous vertical corrector must not replace the horizontal selection."""
     shared = Vcor(eid="other")
     h, v = Hcor(l=.2, eid="H"), Vcor(l=.4, eid="V")
-    d = Drift(l=1.)
+    d = Drift(l=1., eid="D")
     orbit = Orbit(MagneticLattice([d, shared, v, d, h, shared]), empty=True)
     orbit.create_correctors(["H", "V"])
     assert (v.lat_inx, h.lat_inx) == (2, 4)
@@ -76,7 +76,7 @@ def test_orbit_accepts_distinct_instances_with_equal_ids() -> None:
 def test_conversion_resolves_each_corrector_before_tracking(missing: bool) -> None:
     """Reject missing and multiply placed objects regardless of matching IDs."""
     first, shared = Hcor(eid="C"), Vcor(eid="V")
-    lat = MagneticLattice([first, shared, Drift(l=1.), shared])
+    lat = MagneticLattice([first, shared, Drift(l=1., eid="D"), shared])
     selected = Vcor(eid="V") if missing else shared
     message = "not present" if missing else r"indices \[1, 3\]"
     with patch("ocelot.utils.bump_utils.lattice_track") as track:
@@ -101,7 +101,7 @@ def test_conversion_uses_placement_edges_for_distinct_same_id_correctors() -> No
     h = Hcor(l=.2, angle=.001, eid="C")
     v = Vcor(l=.1, angle=-.002, eid="C")
     shared = Hcor(angle=.003, eid="C")
-    d = Drift(l=1.)
+    d = Drift(l=1., eid="D")
     lat = MagneticLattice([d, shared, h, v, shared, d], method={Drift: SecondTM})
     result = convert_cors2dipoles(lat, [v, h], 1.)
     left, first, horizontal, vertical, last, right = result.sequence

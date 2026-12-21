@@ -12,7 +12,7 @@ from ocelot.cpbd.observation import Face, Observation
 def _layout(parent: MagneticLattice, anchor: str | int | Observation) -> MachineLayout:
     """Register the child first so anchor resolution has to wait for the survey."""
     layout = MachineLayout()
-    child = MagneticLattice([Drift(l=1.)])
+    child = MagneticLattice([Drift(l=1., eid="D")])
     layout.add_line("child", child, parent_name="parent", anchor_element_id=anchor)
     layout.add_line("parent", parent)
     return layout
@@ -43,7 +43,7 @@ def test_numeric_anchor_id_is_distinct_from_an_observation_index() -> None:
 def test_branch_inherits_position_and_orientation_of_selected_bend(face: Face) -> None:
     """Follow the local tangent at the correct face of a repeated tilted bend."""
     bend = SBend(l=1., angle=0.1, tilt=0.3, eid="B")
-    parent = MagneticLattice([bend, Drift(l=2.), bend])
+    parent = MagneticLattice([bend, Drift(l=2., eid="D"), bend])
     midpoints, exits = parent.survey()
     point = {"entrance": exits[2], "centre": midpoints[3], "exit": exits[3]}[face]
     with pytest.raises(ValueError, match="indices"):
@@ -56,6 +56,6 @@ def test_branch_inherits_position_and_orientation_of_selected_bend(face: Face) -
 
 def test_child_can_branch_from_a_parent_that_is_itself_a_branch() -> None:
     """Use global survey coordinates at a centre and the next line's entrance."""
-    layout = _layout(MagneticLattice([Drift(l=2.)]), Observation(0, "centre"))
-    layout.add_line("branch", MagneticLattice([Drift(l=3.)]), "child", Observation(0, "entrance"))
+    layout = _layout(MagneticLattice([Drift(l=2., eid="D")]), Observation(0, "centre"))
+    layout.add_line("branch", MagneticLattice([Drift(l=3., eid="D")]), "child", Observation(0, "entrance"))
     assert layout.survey()["branch"][-1]["Z"] == 4.
